@@ -39,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rebuilds only its own workspace's rails, at most 10 times a second, instead of
   every workspace's on every frame. With 100 chats open, five of them busy,
   the daemon used two-thirds of a core while a client was attached.
+- **1.6.0-dev.5: the updater still recognises a test build under a newer
+  cargo.** `butai update` refuses to replace a binary that cargo built, and
+  finds one by looking for cargo's tag in the directories above it. Newer
+  cargo versions put test binaries deeper, past where that search stopped, so
+  the check missed them and an end-to-end test failed on CI. The search now
+  looks eight directories up instead of four. Installed binaries and ordinary
+  `cargo build` output were recognised before and still are.
 - **1.6.0-dev.3: the browser's key tables say what its keys do.** HELP's
   keyboard is drawn from these tables, and several of their rows described keys
   the browser never handled, while some keys it did handle were in no table.

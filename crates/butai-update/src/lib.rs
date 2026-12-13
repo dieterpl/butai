@@ -358,10 +358,18 @@ fn in_cargo_target(path: &Path) -> bool {
     if is_profile && parts.any(|c| c == "target") {
         return true;
     }
-    // Bounded: a target root is one or two directories above the binary, and
-    // walking to `/` would ask about every parent on the way.
-    path.ancestors().skip(1).take(4).any(is_cargo_cache_dir)
+    // Bounded: walking to `/` would ask about every parent on the way. A
+    // binary cargo hands over sits one or two directories below the target
+    // root. A test binary sits deeper, and how deep depends on the cargo: under
+    // `<profile>/deps/` until the build directory was reorganised, and under
+    // `<profile>/build/<crate>/<hash>/out/` since — six below a plain target
+    // root, seven below one for a cross build.
+    path.ancestors().skip(1).take(CARGO_TARGET_DEPTH).any(is_cargo_cache_dir)
 }
+
+/// How many directories above a binary [`in_cargo_target`] looks for the tag.
+#[cfg(any(unix, test))]
+const CARGO_TARGET_DEPTH: usize = 8;
 
 /// Does this directory carry the tag cargo puts at the root of a target dir?
 ///
@@ -1176,6 +1184,34 @@ mod tests {
         std::fs::write(root.join("CACHEDIR.TAG"), "not the signature\n").unwrap();
         assert!(!in_cargo_target(&exe));
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A test binary is a cargo build too, wherever cargo puts it.
+    ///
+    /// Cargo moved them: from `<profile>/deps/` to
+    /// `<profile>/build/<crate>/<hash>/out/`. The search for the tag stopped
+    /// four directories up, which the new place is past, so a test binary
+    /// stopped being recognised, the updater went on to ask GitHub what was
+    /// published, and the end-to-end test that relies on the refusal failed on
+    /// every runner with the newer cargo.
+    #[test]
+    fn a_test_binary_is_a_cargo_build_in_either_layout() {
+        let root = std::env::temp_dir().join(format!("butai-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n")
+            .unwrap();
+        for below in [
+            "debug/deps",
+            "debug/build/butai-server/b35252cd2a159e60/out",
+            "aarch64-apple-darwin/debug/build/butai-server/b35252cd2a159e60/out",
+        ] {
+            let dir = root.join(below);
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("e2e_http-b35252cd2a159e60");
+            std::fs::write(&exe, b"").unwrap();
+            assert!(in_cargo_target(&exe), "not recognised under {below}");
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 }
