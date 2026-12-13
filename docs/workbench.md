@@ -724,10 +724,19 @@ the terminal's pointer and this client's keyboard are two different things:
 
 **The pointer, through your terminal.** Every URL is marked up as an OSC 8
 hyperlink as the cells are painted, so hovering underlines it and your terminal's
-own gesture opens it — cmd-click in iTerm2 and Ghostty, ctrl-click in GNOME
-Terminal and Windows Terminal, ctrl-shift-click in kitty. butai keeps mouse
-tracking on, so a plain click is a click *in* butai and the modifier is what
-tells the two apart; that is your terminal's rule, not butai's.
+own gesture opens it — cmd-click in iTerm2, ctrl-click in GNOME Terminal and
+Windows Terminal, ctrl-shift-click in kitty. butai keeps mouse tracking on, so
+a plain click is a click *in* butai and the modifier is what tells the two
+apart; that is your terminal's rule, not butai's.
+
+**Ghostty needs shift as well.** Once an application tracks the mouse, Ghostty
+acts on a link only while shift is held: cmd-shift-click on a Mac,
+ctrl-shift-click on Linux. Without shift the click goes to butai.
+
+**The pointer, through butai.** Ctrl-click a link and butai follows it itself,
+whatever the terminal does with links: it opens in this machine's browser, or
+is copied to the clipboard where there is none, which is the ssh case. This is
+the gesture to use in a terminal whose own does nothing.
 
 A terminal that does not implement OSC 8 discards the sequence and shows the
 text, which is the normal outcome for one that has never heard of it. **tmux

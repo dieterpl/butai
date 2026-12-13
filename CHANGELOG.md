@@ -36,7 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as long as the workspace was open; it now idles at under 1%. Two changes.
   Files over 1 MB are listed without `+n −n` line counts, so they are never
   read. And after a scan lands, the periodic rescan rests nine times as long as
-  the scan took, so a slow repository costs at most a tenth of a core; a tick
+  the scan took, so a slow repository costs about a tenth of a core (11% measured
+  with 20,000 small untracked files); a tick
   during a running scan no longer queues another to follow it. A scan you ask
   for by staging, committing or uploading still runs at once. In a repository
   whose scan is slow, changes made outside butai can take longer to appear in
@@ -92,6 +93,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **1.6.0-dev.7: ctrl-click follows a link.** butai keeps mouse tracking on, so
+  the terminal hands it every click and decides for itself what is left for
+  links. Ghostty acts on one only while shift is held as well, so cmd-click and
+  ctrl-click did nothing there. Ctrl-click on any URL on screen is now handled
+  by butai: it opens in this machine's browser, or is copied to the clipboard
+  where there is none. Either mouse button counts, because ctrl-click is the
+  secondary click on a Mac. The terminal's own gesture still works where it
+  did; in Ghostty that is cmd-shift-click, which the docs now say.
 - **1.6.0-dev.2: HELP's Keys page is a keyboard.** The Keys topic opens on a
   full keyboard (function row, letters, modifiers, space bar, and the
   navigation keys when there is room). Each key says what it does and is

@@ -651,6 +651,9 @@ pub async fn run(
     // What the terminal's own cursor was last left as; `None` until the
     // first paint, so that one always writes.
     let mut shown_caret: Option<Caret> = None;
+    // A ctrl-click that followed a link is still held down: its drags and its
+    // release are part of that gesture, not input for anything else.
+    let mut link_press = false;
     // The URLs on the screen as it was last painted, from the same pass that
     // marked them up for the terminal. The picker reads this rather than
     // scanning again: a link you can see is a link that has been drawn, and two
@@ -1332,6 +1335,30 @@ pub async fn run(
                 dirty = true;
             }
             Some(ev) = input.recv() => {
+                // A ctrl-click on a link follows it, here rather than in the
+                // terminal. With mouse tracking on, a terminal hands every
+                // click to the application, and what it still does for a link
+                // is its own rule: Ghostty acts on one only while shift is
+                // held as well, so the gesture its users know did nothing.
+                // Before `handle_input`, because the links are the painted
+                // screen's and this is where that map lives.
+                match link_click(&ev, &screen_links, view.overlay.is_some(), &mut link_press) {
+                    LinkClick::Follow(url) => {
+                        match links::open(&url) {
+                            Ok(()) => view.flash = Some(format!("opened {url}")),
+                            // No browser on this machine: the ssh case. The
+                            // clipboard is the terminal's machine, which has one.
+                            Err(e) => {
+                                crate::tui::set_clipboard(&url).ok();
+                                view.flash = Some(format!("{e} — copied it instead"));
+                            }
+                        }
+                        dirty = true;
+                        continue;
+                    }
+                    LinkClick::Swallow => continue,
+                    LinkClick::No => {}
+                }
                 match handle_input(
                     ev,
                     &mut view,
@@ -9876,6 +9903,59 @@ fn handle_input(
     flow
 }
 
+/// What a terminal event means for the links on screen.
+#[derive(Debug, PartialEq, Eq)]
+enum LinkClick {
+    /// A ctrl-click landed on this link.
+    Follow(String),
+    /// The rest of a click that followed a link — its drag, its release.
+    Swallow,
+    /// Not about a link; route it as usual.
+    No,
+}
+
+/// Is this event a ctrl-click on a link, or the tail of one?
+///
+/// Either button, because ctrl-click *is* the secondary click on a Mac and
+/// some terminals report it that way. Never with shift, which is left to the
+/// terminal throughout, and never under a modal, which owns the pointer.
+/// `held` carries the press across events: a release that reached the pane
+/// without its press would be half a click to a program tracking the mouse.
+fn link_click(
+    ev: &event::Event,
+    links: &links::ScreenLinks,
+    modal: bool,
+    held: &mut bool,
+) -> LinkClick {
+    let event::Event::Mouse(m) = ev else {
+        *held = false;
+        return LinkClick::No;
+    };
+    match m.kind {
+        event::MouseEventKind::Down(event::MouseButton::Left | event::MouseButton::Right) => {
+            *held = false;
+            let ctrl_only = m.modifiers.contains(event::KeyModifiers::CONTROL)
+                && !m.modifiers.contains(event::KeyModifiers::SHIFT);
+            if modal || !ctrl_only {
+                return LinkClick::No;
+            }
+            match links.at(m.column, m.row) {
+                Some((_, url)) => {
+                    *held = true;
+                    LinkClick::Follow(url.to_string())
+                }
+                None => LinkClick::No,
+            }
+        }
+        event::MouseEventKind::Drag(_) if *held => LinkClick::Swallow,
+        event::MouseEventKind::Up(_) if *held => {
+            *held = false;
+            LinkClick::Swallow
+        }
+        _ => LinkClick::No,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn route_input(
     ev: event::Event,
@@ -17987,6 +18067,55 @@ name = \"terminal\"
             ..quiet
         };
         assert!(frame_changes(&stage, &cells), "a changed cell was not drawn");
+    }
+
+    /// A ctrl-click on a link follows it without the terminal's help.
+    ///
+    /// butai keeps mouse tracking on, so the terminal hands it every click and
+    /// decides for itself what is left for links. Ghostty acts on one only
+    /// while shift is held too, so cmd-click and ctrl-click did nothing there.
+    #[test]
+    fn a_ctrl_click_on_a_link_follows_it_and_swallows_the_rest_of_the_click() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 3));
+        put_str_test(&mut buf, "see https://example.com/a for more");
+        let links = links::ScreenLinks::of(&buf, None);
+        let mouse = |kind, column, modifiers| {
+            event::Event::Mouse(event::MouseEvent { kind, column, row: 0, modifiers })
+        };
+        let down = event::MouseEventKind::Down(event::MouseButton::Left);
+        let up = event::MouseEventKind::Up(event::MouseButton::Left);
+        let ctrl = event::KeyModifiers::CONTROL;
+        let none = event::KeyModifiers::NONE;
+        let mut held = false;
+
+        // A plain click on the link is a click in butai, as before.
+        assert_eq!(link_click(&mouse(down, 8, none), &links, false, &mut held), LinkClick::No);
+        // So is a ctrl-click that misses.
+        assert_eq!(link_click(&mouse(down, 1, ctrl), &links, false, &mut held), LinkClick::No);
+        // Shift belongs to the terminal, and a modal owns the pointer.
+        let ctrl_shift = ctrl | event::KeyModifiers::SHIFT;
+        assert_eq!(
+            link_click(&mouse(down, 8, ctrl_shift), &links, false, &mut held),
+            LinkClick::No
+        );
+        assert_eq!(link_click(&mouse(down, 8, ctrl), &links, true, &mut held), LinkClick::No);
+        assert!(!held, "a click that followed nothing was left held");
+
+        // On the link: followed, and its release goes nowhere else.
+        assert_eq!(
+            link_click(&mouse(down, 8, ctrl), &links, false, &mut held),
+            LinkClick::Follow("https://example.com/a".into())
+        );
+        assert_eq!(link_click(&mouse(up, 8, ctrl), &links, false, &mut held), LinkClick::Swallow);
+        // The next release is somebody else's.
+        assert_eq!(link_click(&mouse(up, 8, none), &links, false, &mut held), LinkClick::No);
+
+        // The secondary button too: ctrl-click is that on a Mac.
+        let right = event::MouseEventKind::Down(event::MouseButton::Right);
+        assert_eq!(
+            link_click(&mouse(right, 8, ctrl), &links, false, &mut held),
+            LinkClick::Follow("https://example.com/a".into())
+        );
     }
 
     // ---- dialogs -----------------------------------------------------------

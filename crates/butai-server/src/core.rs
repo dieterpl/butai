@@ -6106,10 +6106,16 @@ mod tests {
         core.request_git_refresh(pane);
         assert!(core.git_refreshing.contains(&pane), "an explicit refresh waited on the rest");
 
-        // And a quick scan rests so briefly the next tick runs as before.
+        // And a quick scan rests so briefly the next tick runs as before. The
+        // snapshot is taken first so that the time it takes on a loaded
+        // machine is not counted as the scan's.
+        let snap = crate::pane::git::GitPane::compute(dir.path());
         core.git_scan_started.insert(pane, Instant::now() - Duration::from_millis(5));
-        land(&mut core);
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        core.handle(Event::GitRefreshed(pane, snap));
+        let until = core.git_scan_rest[&pane];
+        let rest = until.saturating_duration_since(Instant::now());
+        assert!(rest < Duration::from_secs(1), "a 5 ms scan rested {rest:?}");
+        tokio::time::sleep(rest + Duration::from_millis(5)).await;
         core.poll_git();
         assert!(core.git_refreshing.contains(&pane), "a quick scan held the next tick back");
     }
