@@ -648,6 +648,9 @@ pub async fn run(
     let mut usage = chrome::usage::Usage::default();
     let mut drag = Drag::default();
     let mut painted = Buffer::empty(Rect::new(0, 0, cols, rows));
+    // What the terminal's own cursor was last left as; `None` until the
+    // first paint, so that one always writes.
+    let mut shown_caret: Option<Caret> = None;
     // The URLs on the screen as it was last painted, from the same pass that
     // marked them up for the terminal. The picker reads this rather than
     // scanning again: a link you can see is a link that has been drawn, and two
@@ -966,6 +969,7 @@ pub async fn run(
             sync_tab_order(&mut view, &daemons, &hosts);
             (screen_links, last_frame) = paint(
                 &mut painted,
+                &mut shown_caret,
                 cols,
                 rows,
                 &daemons,
@@ -1099,12 +1103,19 @@ pub async fn run(
             },
             msg = recv_stage(stage.as_mut()) => match msg {
                 Some(ServerMsg::Frame(frame)) => {
+                    // Only a frame that moved something repaints. A daemon
+                    // older than this client sends one carrying no cells and
+                    // the same cursor whenever *any* pane prints, so without
+                    // this a busy agent on a tab nobody is looking at repainted
+                    // the whole screen ten times a second.
                     if let Some(s) = stage.as_mut() {
+                        dirty |= frame_changes(s, &frame);
                         s.wants_mouse = frame.wants_mouse;
                         s.cursor = frame.cursor;
                         apply_frame(&mut s.buf, &frame);
+                    } else {
+                        dirty = true;
                     }
-                    dirty = true;
                 }
                 Some(ServerMsg::Bell) => {
                     let mut out = io::stdout();
@@ -11818,6 +11829,7 @@ fn sync_gauges(view: &mut View, daemons: &[Daemon], hosts: &[Option<String>]) {
 #[allow(clippy::too_many_arguments)]
 fn paint(
     painted: &mut Buffer,
+    shown_caret: &mut Option<Caret>,
     cols: u16,
     rows: u16,
     daemons: &[Daemon],
@@ -11918,12 +11930,21 @@ fn paint(
 
     if painted.area != area {
         *painted = Buffer::empty(area);
+        *shown_caret = None;
         // A resized terminal has nothing reliable to diff against.
         let mut out = io::stdout().lock();
         queue!(out, terminal::Clear(terminal::ClearType::All))?;
         out.flush()?;
     }
     let diff = painted.diff(&screen);
+    let want = Caret { at: caret, stage_focus: view.focus == Focus::Stage };
+    // Nothing to write: no cell moved and the cursor is already where and what
+    // it should be. Skipping the write here, rather than sending a hide and a
+    // show around zero cells, keeps a repaint that changed nothing from waking
+    // the terminal emulator as well.
+    if diff.is_empty() && *shown_caret == Some(want) {
+        return Ok((links, moving));
+    }
     let mut out = io::stdout().lock();
     // Hidden for the paint itself. Every cell written parks the cursor after
     // it, so a visible one would skitter across the screen following the diff.
@@ -11954,7 +11975,17 @@ fn paint(
     }
     out.flush()?;
     *painted = screen;
+    *shown_caret = Some(want);
     Ok((links, moving))
+}
+
+/// The terminal cursor a paint left behind: where it is (`None` = hidden), and
+/// whether it wears the stage's shape or the rail's. A paint whose diff is
+/// empty can skip the terminal only if this has not changed either.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Caret {
+    at: Option<(u16, u16)>,
+    stage_focus: bool,
 }
 
 /// Ends the hyperlink a cell run was written into: OSC 8 with no id and no
@@ -12108,6 +12139,16 @@ fn apply_style(out: &mut impl Write, style: Style) -> Result<()> {
 }
 
 /// Apply a damage diff from the daemon into the stage buffer.
+/// Whether applying `update` to `stage` changes anything that is drawn: a
+/// cell, the cursor, or who owns a drag. A frame with none of those is the
+/// daemon saying "still here", and repainting for it is pure cost.
+fn frame_changes(stage: &Stage, update: &FrameUpdate) -> bool {
+    update.full
+        || !update.cells.is_empty()
+        || stage.cursor != update.cursor
+        || stage.wants_mouse != update.wants_mouse
+}
+
 fn apply_frame(buf: &mut Buffer, update: &FrameUpdate) {
     if update.full {
         buf.reset();
@@ -17905,6 +17946,47 @@ name = \"terminal\"
         // machine that is already down has no photograph to point at.
         let down = Stage::down(PaneId(1), Rect::new(0, 0, 10, 3), Instant::now());
         assert!(!down.has_frame());
+    }
+
+    /// A frame that carries no cells and leaves the cursor and mouse mode where
+    /// they were changes nothing on screen, so it must not cost a repaint.
+    ///
+    /// The daemon sent exactly that whenever *any* pane printed, which made a
+    /// busy agent on a tab nobody was looking at repaint the whole screen about
+    /// ten times a second. Anything that does move — a cell, the cursor, the
+    /// mouse mode, a full reset — still repaints.
+    #[test]
+    fn a_frame_that_changes_nothing_does_not_repaint() {
+        let mut stage = Stage::down(PaneId(1), Rect::new(0, 0, 10, 3), Instant::now());
+        stage.cursor = Some((2, 1));
+        let quiet = FrameUpdate {
+            full: false,
+            cells: Vec::new(),
+            cursor: Some((2, 1)),
+            cursor_shape: Default::default(),
+            wants_mouse: false,
+        };
+        assert!(!frame_changes(&stage, &quiet), "an empty frame repainted the screen");
+
+        let moved = FrameUpdate { cursor: Some((3, 1)), ..quiet.clone() };
+        assert!(frame_changes(&stage, &moved), "a moved cursor was not drawn");
+        let hidden = FrameUpdate { cursor: None, ..quiet.clone() };
+        assert!(frame_changes(&stage, &hidden), "a hidden cursor was left showing");
+        let mouse = FrameUpdate { wants_mouse: true, ..quiet.clone() };
+        assert!(frame_changes(&stage, &mouse), "a mouse-mode change was ignored");
+        let full = FrameUpdate { full: true, ..quiet.clone() };
+        assert!(frame_changes(&stage, &full), "a full frame was ignored");
+        let cell = butai_protocol::Cell {
+            ch: "x".into(),
+            fg: Default::default(),
+            bg: Default::default(),
+            mods: Default::default(),
+        };
+        let cells = FrameUpdate {
+            cells: vec![butai_protocol::CellRun { x: 0, y: 0, cells: vec![cell] }],
+            ..quiet
+        };
+        assert!(frame_changes(&stage, &cells), "a changed cell was not drawn");
     }
 
     // ---- dialogs -----------------------------------------------------------

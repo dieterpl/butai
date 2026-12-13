@@ -29,6 +29,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **1.6.0-dev.5: busy chats on other tabs no longer cost CPU.** A pane that
+  prints now re-renders only the clients showing it. The daemon used to
+  re-render every client, sending an empty frame to the rest, and the TUI
+  repainted the whole screen for each one: about 11 repaints a second for one
+  busy chat on a hidden tab. Now the daemon sends no frame that changes nothing,
+  and the TUI repaints only for a frame that does. A repaint whose result
+  matches what is already on screen writes nothing to the terminal. Output also
+  rebuilds only its own workspace's rails, at most 10 times a second, instead of
+  every workspace's on every frame. With 100 chats open, five of them busy,
+  the daemon used two-thirds of a core while a client was attached.
 - **1.6.0-dev.3: the browser's key tables say what its keys do.** HELP's
   keyboard is drawn from these tables, and several of their rows described keys
   the browser never handled, while some keys it did handle were in no table.

@@ -42,6 +42,12 @@ use crate::workbench::{AgentMeta, ProcMeta, SysStats, Workspace};
 const UNWATCHED_PANE_SIZE: (u16, u16) = (24, 80);
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// How often pane output alone may re-publish a workspace's rails. Output
+/// changes an agent row (its prompt, its title) far less often than it changes
+/// cells, and every rebuild re-reads each agent's screen, so this runs on its
+/// own slower clock. Anything else that moves a rail sets `dirty` and goes out
+/// on the next frame as before.
+const DETAIL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// After an agent's "working" marker disappears and its output goes quiet, wait
 /// this long before declaring it finished (`working -> finished`). Debounces
@@ -339,6 +345,11 @@ struct ClientState {
     /// the client replaces the screen rather than patching a pane it is no
     /// longer showing.
     last_frame: Option<Buffer>,
+    /// The cursor and mouse mode the last frame sent carried, so a frame that
+    /// changes neither and has no cells is not sent at all. Only meaningful
+    /// alongside `last_frame`: a `None` there forces a full frame anyway.
+    last_cursor: Option<(u16, u16)>,
+    last_wants_mouse: bool,
     /// Where a left-button press started, for drag text-selection over the pane.
     sel_anchor: Option<(u16, u16)>,
     /// Active selection (anchor, current) in pane cells, drawn reversed and
@@ -365,7 +376,18 @@ pub struct ServerCore {
     usage: Option<UsageDto>,
     next_pane: u64,
     next_ws: u64,
+    /// Anything may have changed: every streaming client re-renders and every
+    /// workspace's rails are rebuilt on the next frame.
     dirty: bool,
+    /// Panes that printed since the last frame. Output is by far the most
+    /// frequent reason to render, and it only concerns the clients streaming
+    /// that pane and the workspace that holds it — so it is tracked apart from
+    /// `dirty` rather than making one busy agent re-render every client and
+    /// rebuild every workspace.
+    output_panes: std::collections::HashSet<PaneId>,
+    /// Workspaces whose rails pane output may have moved, waiting for the
+    /// [`DETAIL_INTERVAL`] clock. Only filled while something is subscribed.
+    detail_stale: std::collections::HashSet<SessionId>,
     /// Marquee animation phase, advanced by `Event::Tick`.
     anim: u64,
     /// Whether the last frame drew scrolling text (so ticks keep repainting).
@@ -874,6 +896,8 @@ impl ServerCore {
             next_pane: 1,
             next_ws: 1,
             dirty: false,
+            output_panes: std::collections::HashSet::new(),
+            detail_stale: std::collections::HashSet::new(),
             anim: 0,
             wants_anim: false,
             fast_anim: 0,
@@ -952,6 +976,7 @@ impl ServerCore {
     ) -> Option<butai_update::Staged> {
         self.restore_session();
         let mut last_render = Instant::now() - FRAME_INTERVAL;
+        let mut last_detail = Instant::now() - DETAIL_INTERVAL;
         loop {
             // Handle all pending control events first (priority), then a capped
             // batch of PTY output. `saturated` means output was left queued.
@@ -962,14 +987,15 @@ impl ServerCore {
             }
 
             let now = Instant::now();
-            if self.dirty && now >= last_render + FRAME_INTERVAL {
-                self.render_all();
-                // On the same clock as the frames, for the same reason: a client
-                // drawing the rails itself needs them to change when the pane
-                // beside them does, not on the next ~2s sampler tick.
-                self.broadcast_ws_details();
-                self.dirty = false;
+            if self.frame_pending() && now >= last_render + FRAME_INTERVAL {
+                self.render_frame();
                 last_render = now;
+            }
+            // On a slower clock than the frames: see `DETAIL_INTERVAL`. Rails
+            // moved by anything but output already went out with the frame.
+            if !self.detail_stale.is_empty() && now >= last_detail + DETAIL_INTERVAL {
+                self.broadcast_stale_details();
+                last_detail = now;
             }
             // This loop is the only thread that owns panes, drains PTY output,
             // and renders, so a slow iteration freezes every pane and client at
@@ -999,10 +1025,12 @@ impl ServerCore {
                 continue;
             }
 
-            // Idle: block until a control event, PTY output, or the render
-            // deadline. The control channel is `biased` first so it wins any tie.
-            if self.dirty {
-                let deadline = last_render + FRAME_INTERVAL;
+            // Idle: block until a control event, PTY output, or the next render
+            // or rails deadline. The control channel is `biased` first so it
+            // wins any tie.
+            let frame_at = self.frame_pending().then(|| last_render + FRAME_INTERVAL);
+            let detail_at = (!self.detail_stale.is_empty()).then(|| last_detail + DETAIL_INTERVAL);
+            if let Some(deadline) = frame_at.into_iter().chain(detail_at).min() {
                 tokio::select! {
                     biased;
                     ev = rx.recv() => { match ev { Some(ev) => self.handle(ev), None => break } }
@@ -1118,7 +1146,7 @@ impl ServerCore {
         if let Some(PaneState::Terminal(t)) = self.panes.get_mut(&pane) {
             t.feed_output(bytes);
             announced = t.take_announcements();
-            self.dirty = true;
+            self.output_panes.insert(pane);
         }
         for a in announced {
             self.on_remote_announce(pane, a);
@@ -1144,6 +1172,8 @@ impl ServerCore {
                         rows: 24,
                         control: false,
                         last_frame: None,
+                        last_cursor: None,
+                        last_wants_mouse: false,
                         sel_anchor: None,
                         sel: None,
                     },
@@ -4354,14 +4384,30 @@ impl ServerCore {
     /// before building a single DTO, and drops the snapshots it was holding so
     /// an idle daemon is not carrying a copy of every rail.
     fn broadcast_ws_details(&mut self) {
+        let ids: Vec<SessionId> = self.order.clone();
+        self.broadcast_details_of(ids);
+    }
+
+    /// [`Self::broadcast_ws_details`] for just the workspaces pane output
+    /// marked, on the [`DETAIL_INTERVAL`] clock.
+    fn broadcast_stale_details(&mut self) {
+        let stale = std::mem::take(&mut self.detail_stale);
+        // In tab order, the same as a full broadcast.
+        let ids: Vec<SessionId> =
+            self.order.iter().copied().filter(|s| stale.contains(s)).collect();
+        self.broadcast_details_of(ids);
+    }
+
+    fn broadcast_details_of(&mut self, ids: Vec<SessionId>) {
         if self.api_subs.is_empty() {
             self.last_detail.clear();
+            self.detail_stale.clear();
             return;
         }
-        let ids: Vec<SessionId> = self.order.clone();
         // A workspace that is gone should not leave its last snapshot behind to
         // be compared against if the id is ever reused.
-        self.last_detail.retain(|id, _| ids.contains(id));
+        let order = &self.order;
+        self.last_detail.retain(|id, _| order.contains(id));
         for sid in ids {
             let Some(detail) = self.build_ws_detail(sid) else { continue };
             if self.last_detail.get(&sid) == Some(&detail) {
@@ -5389,7 +5435,9 @@ impl ServerCore {
             render::diff_to_frame(client.last_frame.as_ref(), &buf, cursor);
         update.wants_mouse = wants_mouse;
         client.last_frame = Some(buf);
-        if update.full || !update.cells.is_empty() || update.cursor.is_some() {
+        if frame_worth_sending(&update, client.last_cursor, client.last_wants_mouse) {
+            client.last_cursor = update.cursor;
+            client.last_wants_mouse = update.wants_mouse;
             let _ = client.tx.send(ServerMsg::Frame(update));
         }
     }
@@ -5403,16 +5451,83 @@ impl ServerCore {
     /// daemon to render is the one thing only it can — a program's cells coming
     /// off a PTY.
     fn render_all(&mut self) {
+        self.render_clients(None);
+    }
+
+    /// Draw the clients streaming a pane — all of them, or with `only`, just
+    /// those streaming one of those panes.
+    fn render_clients(&mut self, only: Option<&std::collections::HashSet<PaneId>>) {
         let pane_client_ids: Vec<ClientId> = self
             .clients
             .iter()
-            .filter(|(_, c)| !c.control && c.pane.is_some())
+            .filter(|(_, c)| !c.control)
+            .filter(|(_, c)| c.pane.is_some_and(|p| only.is_none_or(|set| set.contains(&p))))
             .map(|(id, _)| *id)
             .collect();
         for id in pane_client_ids {
             self.render_pane_client(id);
         }
     }
+
+    /// Whether the next frame tick has anything to do.
+    fn frame_pending(&self) -> bool {
+        self.dirty || !self.output_panes.is_empty()
+    }
+
+    /// One frame tick.
+    ///
+    /// `dirty` means anything may have moved, so every client re-renders and
+    /// every workspace's rails go out now — on the frame clock, because a client
+    /// drawing the rails itself needs them to change when the pane beside them
+    /// does. Output alone re-renders only the clients streaming a pane that
+    /// printed, and queues just the workspaces holding those panes for the
+    /// slower [`DETAIL_INTERVAL`] clock.
+    fn render_frame(&mut self) {
+        let printed = std::mem::take(&mut self.output_panes);
+        if self.dirty {
+            self.render_all();
+            self.broadcast_ws_details();
+            self.detail_stale.clear();
+            self.dirty = false;
+            return;
+        }
+        self.render_clients(Some(&printed));
+        if self.api_subs.is_empty() {
+            return;
+        }
+        for pane in printed {
+            match self.ws_of_pane(pane) {
+                Some(sid) => {
+                    self.detail_stale.insert(sid);
+                }
+                // A pane no workspace lists has no rail to move; but should one
+                // ever turn up, rebuilding all of them is the safe answer.
+                None => self.detail_stale.extend(self.order.iter().copied()),
+            }
+        }
+    }
+
+    /// The workspace that holds `pane`, in any of its slots.
+    fn ws_of_pane(&self, pane: PaneId) -> Option<SessionId> {
+        self.workspaces
+            .values()
+            .find(|w| w.stage == Some(pane) || w.all_panes().contains(&pane))
+            .map(|w| w.id)
+    }
+}
+
+/// Whether a rendered frame tells the client anything: it is full, it changes
+/// a cell, or it moves the cursor or the mouse mode from what was last sent.
+/// Anything else is a frame the client would apply and repaint for nothing.
+fn frame_worth_sending(
+    update: &FrameUpdate,
+    last_cursor: Option<(u16, u16)>,
+    last_wants_mouse: bool,
+) -> bool {
+    update.full
+        || !update.cells.is_empty()
+        || update.cursor != last_cursor
+        || update.wants_mouse != last_wants_mouse
 }
 
 /// Row-major span `[x0, x1]` covered by a linear selection on row `y`.
@@ -6424,6 +6539,97 @@ mod tests {
         let other_stage = core.workspaces[&other_ws].stage.expect("no stage pane");
         core.watch_pane(cid, other_stage);
         assert_eq!(core.stage_size(other_ws), (50, 100), "the watch carried no size");
+    }
+
+    /// A frame with no cells that leaves the cursor and mouse mode where the
+    /// last one put them is not worth sending; anything that moves is.
+    #[test]
+    fn only_a_frame_that_moves_something_is_sent() {
+        let quiet = FrameUpdate {
+            full: false,
+            cells: Vec::new(),
+            cursor: Some((4, 2)),
+            cursor_shape: Default::default(),
+            wants_mouse: false,
+        };
+        assert!(!frame_worth_sending(&quiet, Some((4, 2)), false), "sent an empty frame");
+        assert!(frame_worth_sending(&quiet, Some((5, 2)), false), "a moved cursor was not sent");
+        assert!(frame_worth_sending(&quiet, None, false), "a cursor coming back was not sent");
+        let hidden = FrameUpdate { cursor: None, ..quiet.clone() };
+        assert!(frame_worth_sending(&hidden, Some((4, 2)), false), "a hidden cursor was not sent");
+        assert!(
+            frame_worth_sending(&quiet, Some((4, 2)), true),
+            "a mouse-mode change was not sent"
+        );
+        let full = FrameUpdate { full: true, ..quiet };
+        assert!(frame_worth_sending(&full, Some((4, 2)), false), "a full frame was not sent");
+    }
+
+    /// Output in one pane concerns only the clients streaming that pane and
+    /// the workspace holding it.
+    ///
+    /// It used to mark the whole daemon dirty. Then every streaming client was
+    /// re-rendered, and the ones whose pane had not changed were sent an empty
+    /// frame they repainted for. Every workspace's rails were rebuilt too, each
+    /// agent's screen read again, on every frame. With a hundred chats open
+    /// and a client attached, five busy ones kept the daemon at two-thirds of
+    /// a core.
+    #[tokio::test]
+    async fn output_in_one_pane_touches_only_its_viewers_and_its_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (etx, _erx) = unbounded_channel();
+        let (otx, _orx) = tokio::sync::mpsc::channel(OUTPUT_CHANNEL_CAP);
+        let mut core = ServerCore::new(test_config(), etx, otx, CoreMode::Standalone);
+        core.set_session_store(dir.path().join("session.json"));
+
+        let seen_ws = core.create_workspace("seen".into(), dir.path().to_path_buf()).unwrap();
+        let hidden_ws = core.create_workspace("hidden".into(), dir.path().to_path_buf()).unwrap();
+        let seen = core.workspaces[&seen_ws].stage.expect("no stage pane");
+        let hidden = core.workspaces[&hidden_ws].stage.expect("no stage pane");
+
+        // A client streams the first workspace's pane and reads the rails.
+        let (ctx, mut crx) = unbounded_channel();
+        core.handle(Event::ClientConnected(1, ctx));
+        core.attach_client(1, 40, 10, AttachTarget::Pane { pane: seen }, dir.path().into());
+        let (atx, mut arx) = unbounded_channel();
+        core.handle(Event::ApiSubscribe(atx));
+        core.dirty = true;
+        core.render_frame();
+        let frames = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<ServerMsg>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|m| matches!(m, ServerMsg::Frame(_)))
+                .count()
+        };
+        assert!(frames(&mut crx) > 0, "the attach drew nothing; this proves nothing");
+        while arx.try_recv().is_ok() {}
+
+        // The pane nobody is streaming prints.
+        core.on_pty_output(hidden, &mut b"working...\r\n".to_vec());
+        assert!(!core.dirty, "output marked the whole daemon dirty");
+        core.render_frame();
+        assert_eq!(frames(&mut crx), 0, "a client was sent a frame for a pane it is not showing");
+        assert_eq!(
+            core.detail_stale,
+            [hidden_ws].into_iter().collect(),
+            "output queued rails other than its own workspace's"
+        );
+        core.broadcast_stale_details();
+        assert!(core.detail_stale.is_empty(), "the queue was not drained");
+        while let Ok(ev) = arx.try_recv() {
+            if let ApiEvent::WorkspaceDetail(d) = ev {
+                assert_eq!(d.id, hidden_ws, "rebuilt a workspace nothing happened in");
+            }
+        }
+
+        // The streamed pane prints something visible: that is sent.
+        core.on_pty_output(seen, &mut b"hello".to_vec());
+        core.render_frame();
+        assert_eq!(frames(&mut crx), 1, "visible output never reached its client");
+
+        // And output that changes nothing on screen sends nothing.
+        core.on_pty_output(seen, &mut b"\x1b[0m".to_vec());
+        core.render_frame();
+        assert_eq!(frames(&mut crx), 0, "an empty frame was sent");
     }
 
     #[test]
