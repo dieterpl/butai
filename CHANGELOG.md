@@ -29,6 +29,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **1.6.0-dev.6: a repository with large untracked files no longer pins a
+  core.** The daemon rescans each workspace's git status every two seconds, and
+  the scan read every untracked and modified file whole to count its lines. A
+  worktree holding 300 MB of untracked text kept the daemon at 98% of a core for
+  as long as the workspace was open; it now idles at under 1%. Two changes.
+  Files over 1 MB are listed without `+n −n` line counts, so they are never
+  read. And after a scan lands, the periodic rescan rests nine times as long as
+  the scan took, so a slow repository costs at most a tenth of a core; a tick
+  during a running scan no longer queues another to follow it. A scan you ask
+  for by staging, committing or uploading still runs at once. In a repository
+  whose scan is slow, changes made outside butai can take longer to appear in
+  CHANGES.
 - **1.6.0-dev.5: busy chats on other tabs no longer cost CPU.** A pane that
   prints now re-renders only the clients showing it. The daemon used to
   re-render every client, sending an empty frame to the rest, and the TUI

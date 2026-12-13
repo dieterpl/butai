@@ -48,6 +48,14 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// own slower clock. Anything else that moves a rail sets `dirty` and goes out
 /// on the next frame as before.
 const DETAIL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long the periodic git scan rests after one lands, as a multiple of how
+/// long that one took. A scan walks the whole worktree, so its cost is the
+/// repository's to set, not the 2 s tick's: one that takes three seconds, asked
+/// for again the moment it lands, is a core pinned for as long as the workspace
+/// is open. Nine parts rest to one part scan keeps it under a tenth of a core
+/// whatever the repository. A scan that takes 5 ms rests 45 ms, which the tick
+/// never notices.
+const GIT_SCAN_REST: u32 = 9;
 
 /// After an agent's "working" marker disappears and its output goes quiet, wait
 /// this long before declaring it finished (`working -> finished`). Debounces
@@ -447,6 +455,13 @@ pub struct ServerCore {
     /// as staged that are already committed, until something unrelated happens
     /// to trigger a refresh.
     git_refresh_again: std::collections::HashSet<PaneId>,
+    /// When each in-flight scan was started, to learn what a scan of that
+    /// repository costs.
+    git_scan_started: HashMap<PaneId, Instant>,
+    /// Until when the *periodic* scan leaves each pane alone: see
+    /// [`GIT_SCAN_REST`]. A scan somebody asked for — a stage, a commit, an
+    /// upload — never waits on this.
+    git_scan_rest: HashMap<PaneId, Instant>,
     /// The git operation running (or last finished) per **repository root**.
     ///
     /// Keyed by root rather than by workspace because it doubles as the write
@@ -917,6 +932,8 @@ impl ServerCore {
             restoring: false,
             git_refreshing: std::collections::HashSet::new(),
             git_refresh_again: std::collections::HashSet::new(),
+            git_scan_started: HashMap::new(),
+            git_scan_rest: HashMap::new(),
             git_ops: HashMap::new(),
             git_op_seq: 0,
             repo_probing: std::collections::HashSet::new(),
@@ -1186,6 +1203,10 @@ impl ServerCore {
             Event::PaneExited(pane, status) => self.on_pane_exited(pane, status),
             Event::GitRefreshed(pane, snap) => {
                 self.git_refreshing.remove(&pane);
+                if let Some(started) = self.git_scan_started.remove(&pane) {
+                    let rest = started.elapsed() * GIT_SCAN_REST;
+                    self.git_scan_rest.insert(pane, Instant::now() + rest);
+                }
                 if let Some(PaneState::Git(g)) = self.panes.get_mut(&pane) {
                     g.apply(snap);
                     self.dirty = true;
@@ -1207,11 +1228,7 @@ impl ServerCore {
                 // the CHANGES rail tracks edits made outside butai. The scan runs
                 // off-thread (in-flight-deduped) so a slow repo never stalls the
                 // loop between ticks.
-                let changes: Vec<PaneId> =
-                    self.workspaces.values().filter_map(|w| w.changes).collect();
-                for id in changes {
-                    self.request_git_refresh(id);
-                }
+                self.poll_git();
                 // A repo may appear after the workspace opened (`git init`,
                 // a clone landing in the cwd) — pick it up on the same tick.
                 self.attach_new_repos();
@@ -1776,6 +1793,8 @@ impl ServerCore {
             // ...and any re-run it was owed. The pane is gone; rescanning for
             // it would find nothing to apply the snapshot to.
             self.git_refresh_again.remove(&pane);
+            self.git_scan_started.remove(&pane);
+            self.git_scan_rest.remove(&pane);
         }
         let orphaned: Vec<ClientId> = self
             .clients
@@ -3461,6 +3480,34 @@ impl ServerCore {
         self.dirty = true;
     }
 
+    /// The periodic scan: every changes pane that is neither being scanned nor
+    /// resting from its last one.
+    ///
+    /// This is what keeps the CHANGES rail following edits made outside butai,
+    /// and it is the only caller that nothing asked for — so it is the one that
+    /// has to pace itself. Two rules, both about a repository whose scan
+    /// outlasts the tick:
+    ///
+    /// - A pane with a scan in flight is skipped, not asked again. Asking marks
+    ///   it for a re-run the moment the scan lands (which is right for a commit
+    ///   that arrived mid-scan, and wrong for a clock), so every scan was
+    ///   followed immediately by the next.
+    /// - After a scan lands the pane rests for [`GIT_SCAN_REST`] times as long
+    ///   as it took.
+    fn poll_git(&mut self) {
+        let now = Instant::now();
+        let due: Vec<PaneId> = self
+            .workspaces
+            .values()
+            .filter_map(|w| w.changes)
+            .filter(|p| !self.git_refreshing.contains(p))
+            .filter(|p| self.git_scan_rest.get(p).is_none_or(|until| now >= *until))
+            .collect();
+        for id in due {
+            self.request_git_refresh(id);
+        }
+    }
+
     /// Kick off a git status scan for a changes pane on a blocking thread and
     /// deliver the result as [`Event::GitRefreshed`]. The scan walks the whole
     /// worktree — running it on the core loop froze the whole TUI on big repos
@@ -3482,6 +3529,7 @@ impl ServerCore {
             return;
         }
         let workdir = g.workdir().to_path_buf();
+        self.git_scan_started.insert(pane, Instant::now());
         let tx = self.events_tx.clone();
         tokio::task::spawn_blocking(move || {
             let snap = crate::pane::git::GitPane::compute(&workdir);
@@ -6011,6 +6059,61 @@ mod tests {
     /// A commit that lands *while* a status scan is running must still reach
     /// the rail.
     ///
+    /// The periodic git scan paces itself by what a scan costs.
+    ///
+    /// It used to ask for a scan on every 2 s tick whether or not one was
+    /// running. Asking mid-scan marks the pane for a re-run when the scan
+    /// lands, so in a repository whose scan outlasts the tick every scan was
+    /// followed at once by the next: a core pinned for as long as the
+    /// workspace was open. A scan somebody asked for still runs at once.
+    #[tokio::test]
+    async fn the_periodic_git_scan_rests_in_proportion_to_what_a_scan_took() {
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        let (etx, _erx) = unbounded_channel();
+        let (otx, _orx) = tokio::sync::mpsc::channel(OUTPUT_CHANNEL_CAP);
+        let mut core = ServerCore::new(test_config(), etx, otx, CoreMode::Standalone);
+        core.set_session_store(dir.path().join("session.json"));
+        let sid = core.create_workspace("t".into(), dir.path().to_path_buf()).unwrap();
+        let pane = core.workspaces[&sid].changes.expect("a repository has a changes pane");
+        let land = |core: &mut ServerCore| {
+            let snap = crate::pane::git::GitPane::compute(dir.path());
+            core.handle(Event::GitRefreshed(pane, snap));
+        };
+        // Whatever opening the workspace started, let it land.
+        land(&mut core);
+        core.git_scan_rest.clear();
+
+        // The tick starts a scan; a second tick while it runs asks for nothing.
+        core.poll_git();
+        assert!(core.git_refreshing.contains(&pane), "the tick started no scan");
+        core.poll_git();
+        assert!(
+            !core.git_refresh_again.contains(&pane),
+            "a tick during a scan queued another to follow it"
+        );
+
+        // That scan took five seconds: the tick leaves the pane alone after.
+        core.git_scan_started.insert(pane, Instant::now() - Duration::from_secs(5));
+        land(&mut core);
+        assert!(!core.git_refreshing.contains(&pane), "the scan never landed");
+        core.poll_git();
+        assert!(!core.git_refreshing.contains(&pane), "rescanned with no rest after a slow scan");
+        let rest = core.git_scan_rest[&pane] - Instant::now();
+        assert!(rest > Duration::from_secs(40), "a 5 s scan rested only {rest:?}");
+
+        // A scan somebody asked for does not wait.
+        core.request_git_refresh(pane);
+        assert!(core.git_refreshing.contains(&pane), "an explicit refresh waited on the rest");
+
+        // And a quick scan rests so briefly the next tick runs as before.
+        core.git_scan_started.insert(pane, Instant::now() - Duration::from_millis(5));
+        land(&mut core);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        core.poll_git();
+        assert!(core.git_refreshing.contains(&pane), "a quick scan held the next tick back");
+    }
+
     /// The scan walks the worktree off-thread and a per-pane guard stops the
     /// ~2s sampler stacking them. That guard used to **drop** any request that
     /// arrived mid-scan — but the running scan started before the commit, so

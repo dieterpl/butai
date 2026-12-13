@@ -956,6 +956,9 @@ enum DiffSide {
     Index,
 }
 
+/// The largest file [`diff_file_stats`] reads to count its lines.
+const STAT_MAX_BYTES: i64 = 1024 * 1024;
+
 /// Per-file (+added, -deleted) line counts for one side of the tree.
 fn diff_file_stats(
     repo: &Repository,
@@ -969,6 +972,12 @@ fn diff_file_stats(
     // counted correctly. The status scan lists them individually either way, so
     // the row was there with nothing on it.
     opts.include_untracked(true).show_untracked_content(true).recurse_untracked_dirs(true);
+    // No line counts for a file over the cap. Counting means reading the whole
+    // file and walking its lines, on every scan, and libgit2's own limit is
+    // 512 MB — so a worktree holding a few hundred megabytes of untracked logs
+    // or data kept a core busy for as long as its workspace was open. A file
+    // past the cap is still listed; its row just carries no `+n −n`.
+    opts.max_size(STAT_MAX_BYTES);
     let diff = match side {
         DiffSide::Workdir => repo.diff_index_to_workdir(None, Some(&mut opts)),
         DiffSide::Index => {
@@ -1981,6 +1990,32 @@ mod tests {
         assert!(rows_text(&pane).contains(&"U:D:a.txt".to_string()));
         pane.discard_path("a.txt").unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\n");
+    }
+
+    /// A file past the cap is listed without line counts, because counting
+    /// would mean reading it on every scan.
+    ///
+    /// The scan runs every two seconds and used to read every untracked file
+    /// whole. A worktree holding 300 MB of untracked text kept the daemon at a
+    /// full core for as long as its workspace was open.
+    #[test]
+    fn a_large_untracked_file_is_listed_but_not_read_for_line_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        std::fs::write(dir.path().join("small.txt"), "one\ntwo\nthree\n").unwrap();
+        let big = "a line of untracked text\n".repeat(STAT_MAX_BYTES as usize / 25 + 100);
+        assert!(big.len() as i64 > STAT_MAX_BYTES, "the fixture is not past the cap");
+        std::fs::write(dir.path().join("big.txt"), big).unwrap();
+
+        let snap = GitPane::compute(dir.path());
+        let stat_of = |name: &str| {
+            snap.rows.iter().find_map(|r| match r {
+                Row::Unstaged { path, stat, .. } if path == Path::new(name) => Some(*stat),
+                _ => None,
+            })
+        };
+        assert_eq!(stat_of("small.txt"), Some((3, 0)), "a small file lost its line count");
+        assert_eq!(stat_of("big.txt"), Some((0, 0)), "a file past the cap was read for its lines");
     }
 
     #[test]
