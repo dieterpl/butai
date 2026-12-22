@@ -93,6 +93,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **1.6.0-dev.8: worktrees are a layer in BOOTH.** When two or more checkouts of
+  one repository are open, BOOTH groups them under one project row and names each
+  by its branch, with changed files (`±n`) and unpushed commits (`↑n`). Projects
+  and worktrees have their own colours, as the new theme roles `project`,
+  `project_band` and `worktree`. `w` finds, opens or creates a worktree and can
+  start an agent in it. `M` moves an agent and its helpers to another worktree of
+  the same project without restarting them. `x` on a worktree closes it, or
+  removes it from disk, and refuses when that would lose work. A second checkout
+  of an open project no longer runs `.butai.toml` autostart again. Over HTTP:
+  `checkout` on workspace summaries, `moved_from` on agents, and
+  `POST /v1/workspaces/{id}/agents/{pane}/move`. Locked and missing worktrees are
+  now recognised under older versions of git too. Not here yet: the project
+  workspace, where each worktree still has its own tab, and the browser client.
+- **1.6.0-dev.8: BOOTH remembers what you folded.** Machines, projects and
+  worktrees folded in the fleet are still folded after you close butai or the
+  daemon restarts. They are kept by folder in `[booth]` of the config file. The
+  browser client does not remember its folds yet.
 - **1.6.0-dev.7: ctrl-click follows a link.** butai keeps mouse tracking on, so
   the terminal hands it every click and decides for itself what is left for
   links. Ghostty acts on one only while shift is held as well, so cmd-click and

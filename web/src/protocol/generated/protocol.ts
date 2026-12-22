@@ -109,7 +109,16 @@ parent?: PaneId | null,
  * running, moved to the top level. `false` on the wire is skipped, and is
  * the honest default from a daemon that predates forks.
  */
-forked?: boolean, };
+forked?: boolean, 
+/**
+ * The worktree this agent was started in, when it has since been moved to
+ * the one it is listed under; `null` when it never moved.
+ *
+ * A move changes where the agent is *listed*. Its process keeps the folder
+ * it was started in, so a client says so rather than let the row imply the
+ * agent's own idea of where it is has changed.
+ */
+moved_from: string | null, };
 
 /**
  * Attention state of an agent pane (rendered by the apps as
@@ -289,6 +298,41 @@ state: RepoState,
 detached: boolean, };
 
 /**
+ * Where a workspace sits among the checkouts of its repository.
+ */
+export type CheckoutDto = { 
+/**
+ * The repository's shared git directory. Two workspaces with the same key
+ * are worktrees of one project; the text itself means nothing else.
+ */
+key: string, 
+/**
+ * The project's name: the main checkout's folder.
+ */
+project: string, 
+/**
+ * The main checkout, as opposed to a linked worktree.
+ */
+is_main: boolean, 
+/**
+ * The branch checked out here, or `null` when HEAD is detached.
+ */
+branch: string | null, 
+/**
+ * HEAD's short commit id. Empty in a repository with no commits.
+ */
+head: string, 
+/**
+ * Commits not pushed to the upstream. A branch that tracks nothing counts
+ * from the main checkout instead: what it has that the project does not.
+ */
+ahead: number, 
+/**
+ * Worktrees of this repository with no workspace open on them.
+ */
+closed: Array<ClosedWorktreeDto>, };
+
+/**
  * What is known about one agent CLI's account, for the USAGE page.
  *
  * The states are ordered by how much the daemon could find out, and every one
@@ -347,6 +391,11 @@ export type ClientMsg = { "hello": { proto_version: number,
  * Encoding for all subsequent frames (both directions).
  */
 encoding: Encoding, cols: number, rows: number, target: AttachTarget, cwd: string, } } | { "input": InputEvent } | { "resize": { cols: number, rows: number, } } | { "command": Command } | { "watch": { pane: PaneId, } } | "detach" | { "notice": string };
+
+/**
+ * A worktree that exists on disk and is not open in butai.
+ */
+export type ClosedWorktreeDto = { path: string, branch: string | null, };
 
 export type Color = "default" | { "indexed": number } | { "rgb": [number, number, number] };
 
@@ -1221,7 +1270,17 @@ repo_state: RepoState, attached_clients: number,
  *
  * Empty where the project has no workspace file, or names no agents.
  */
-autostart: Array<string>, };
+autostart: Array<string>, 
+/**
+ * Which checkout of which repository this workspace is, or `null` when it
+ * is not one: no repository, a folder *inside* a checkout, or a scan that
+ * has not landed yet.
+ *
+ * It is what lets a client draw a project with several worktrees open as
+ * one project. A daemon from before this field existed sends none, and its
+ * workspaces are then drawn side by side, as they always were.
+ */
+checkout: CheckoutDto | null, };
 
 /**
  * One checkout of a repository (`GET .../git/worktrees`).

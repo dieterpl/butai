@@ -36,6 +36,9 @@ info      = "#8ec07c"  # bright aqua
 ok        = "#b8bb26"  # bright green
 attention = "#fabd2f"  # bright yellow
 danger    = "#fb4934"  # bright red
+project   = "#5fb3a1"
+project_band = "#2e3835"
+worktree  = "#d3869b"
 
 # Footer
 status_bg = "#3c3836"  # bg1

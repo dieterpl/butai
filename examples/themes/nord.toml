@@ -40,6 +40,9 @@ info      = "#81a1c1"  # nord9, frost
 ok        = "#a3be8c"  # nord14, aurora green
 attention = "#ebcb8b"  # nord13, aurora yellow
 danger    = "#bf616a"  # nord11, aurora red
+project   = "#8fbcbb"
+project_band = "#364250"
+worktree  = "#b48ead"
 
 # Footer
 status_bg = "#3b4252"  # nord1

@@ -32,6 +32,7 @@ pub use help::Help;
 pub mod minimap;
 pub mod settings;
 pub mod usage;
+pub mod worktrees;
 pub use settings::Settings;
 
 // The rectangles go by `Geom` here, where `Chrome` already means the drawing.
@@ -41,9 +42,9 @@ use crate::layout::Rect as LRect;
 use crate::theme::{Palette, ThemeColor};
 use crate::verbs::Verb;
 use butai_protocol::api::{
-    AgentDto, AgentState, ApplyTarget, BranchDto, BranchesDto, ChangesDto, DiskDto, DiskKind,
-    FileChange, LogEntryDto, NetDto, NetKind, ProcessDto, RemoteDto, StackDto, StashDto, SysDto,
-    WorkspaceDetail, WorkspaceSummary, WorktreeDto,
+    AgentDto, AgentState, ApplyTarget, BranchDto, BranchesDto, ChangesDto, CheckoutDto, DiskDto,
+    DiskKind, FileChange, LogEntryDto, NetDto, NetKind, ProcessDto, RemoteDto, StackDto, StashDto,
+    SysDto, WorkspaceDetail, WorkspaceSummary, WorktreeDto,
 };
 use butai_protocol::hunk::{FilePatch, Hunk, Origin, Patch, Selection};
 use butai_protocol::{PaneId, SessionId};
@@ -164,6 +165,8 @@ pub struct SpaceRow<'a> {
     /// the name is left to the drawing and this is what anything acting on it
     /// resolves through — the same split [`AllAgentRow`] already makes.
     pub id: SessionId,
+    /// The folder it is, which is what a fold on it is kept by.
+    pub cwd: &'a str,
     pub daemon: usize,
     /// This project's agents, as a window onto the fleet list.
     ///
@@ -187,6 +190,25 @@ pub struct SpaceRow<'a> {
     /// the tab bar are built by walking daemons and then tabs in one order, so
     /// this is that walk's running count.
     pub tab: usize,
+    /// Which checkout of which repository it is. `None` draws it as a project
+    /// of its own, which is what a daemon that never says gets.
+    pub checkout: Option<&'a CheckoutDto>,
+    /// Changed files in it.
+    pub changes: usize,
+}
+
+impl SpaceRow<'_> {
+    /// Its name among its project's worktrees: the branch.
+    pub fn tree_name(&self) -> String {
+        match self.checkout {
+            Some(c) => worktrees::tree_name(c.branch.as_deref(), &c.head),
+            None => self.name.to_string(),
+        }
+    }
+
+    fn is_main(&self) -> bool {
+        self.checkout.is_some_and(|c| c.is_main)
+    }
 }
 
 /// A row of the BOOTH page's fleet column.
@@ -212,7 +234,28 @@ pub enum BoothRow<'a> {
         machine: &'a str,
         /// Its agent rows are hidden.
         folded: bool,
+        /// It is one worktree of the [`Project`](Self::Project) above it, and
+        /// is drawn one step in under its branch's name.
+        tree: bool,
     },
+    /// A repository with more than one checkout open. One with a single
+    /// checkout has no row of this kind: its [`Space`](Self::Space) is the
+    /// project, and nothing about it changes until there is a second.
+    Project {
+        /// Its main checkout, or the first open one: what `+` and `↗` act on.
+        space: SpaceRow<'a>,
+        machine: &'a str,
+        /// How many of its checkouts are open.
+        trees: usize,
+        /// Its worktrees are hidden.
+        folded: bool,
+        /// The loudest thing any agent in it has to say.
+        news: FleetNews,
+        /// The agent the stage shows for it, as an index into the fleet list.
+        preview: Option<usize>,
+    },
+    /// The worktrees of the project above that are on disk and not open.
+    Closed { space: SpaceRow<'a>, machine: &'a str, count: usize },
     /// `sel` is the row's index in the *fleet list* — what
     /// [`fleet_route`](crate::workbench) resolves.
     /// The cursor counts rows of this list, not agents; see [`View::booth_sel`].
@@ -222,7 +265,21 @@ pub enum BoothRow<'a> {
     /// `n` set when the ancestor at level `n` was the last of its siblings (so
     /// no `│` is drawn through that column) and `last` says the same of the row
     /// itself — together everything [`agent_branch`] needs.
-    Agent { row: AllAgentRow<'a>, sel: usize, depth: u16, trail: u32, last: bool },
+    /// `tree` is set under a worktree, which puts it one more step in.
+    Agent { row: AllAgentRow<'a>, sel: usize, depth: u16, trail: u32, last: bool, tree: bool },
+}
+
+impl BoothRow<'_> {
+    /// How many steps in from its machine the row sits.
+    fn level(&self) -> usize {
+        match self {
+            BoothRow::Machine { .. } => 0,
+            BoothRow::Project { .. } => 1,
+            BoothRow::Space { tree, .. } => 1 + usize::from(*tree),
+            BoothRow::Closed { .. } => 2,
+            BoothRow::Agent { tree, .. } => 2 + usize::from(*tree),
+        }
+    }
 }
 
 /// Everything one paint reads.
@@ -2015,6 +2072,8 @@ pub enum Overlay {
     /// line of text, shows why an answer failed, and offers buttons. See
     /// [`dialog`].
     Dialog(DialogOverlay),
+    /// Go to a worktree of a project, or make one. See [`worktrees`].
+    Worktrees(worktrees::WorktreeOverlay),
 }
 
 /// Find a file, or a line in one.
@@ -2426,6 +2485,22 @@ pub enum ListKind {
         daemon: usize,
         workspace: SessionId,
     },
+    /// List an agent under another open worktree of its project. The values are
+    /// workspace ids.
+    MoveAgent {
+        daemon: usize,
+        workspace: SessionId,
+        pane: PaneId,
+    },
+    /// Close a worktree, or close and delete it. `base` is another checkout of
+    /// the same repository, which is where git has to stand to remove this one.
+    CloseWorktree {
+        daemon: usize,
+        workspace: SessionId,
+        base: SessionId,
+        path: String,
+        branch: Option<String>,
+    },
     /// Check out the chosen branch. The current one is marked in the row and
     /// choosing it is a no-op the daemon shrugs off.
     Branch,
@@ -2721,20 +2796,21 @@ pub enum Focus {
 /// moves when an earlier host drops, and folding by index would hand the fold
 /// belonging to the machine that went away to whichever one took its slot.
 ///
-/// It lives in the [`View`] and nowhere else. A fold is a view preference in
-/// exactly the sense the DIFF page's folds are, and neither is written to the
-/// config file: `Z` puts the whole fleet back to an index in one key, which is
-/// what persisting it would have bought.
+/// **And projects by folder, not by workspace id.** A daemon numbers its
+/// workspaces afresh every time it starts, so a fold kept by id would come back
+/// on somebody else's project. These are the `[views]` keys, and `[booth]`
+/// remembers them, so the tree opens the way it was left. The gauges are not
+/// remembered.
 #[derive(Debug, Clone, Default)]
 pub struct Folds {
     /// Machines whose projects are hidden, by label.
     machines: BTreeSet<String>,
-    /// Projects whose agents are hidden, by machine label and workspace id.
-    ///
-    /// The pair, because an id is only unique on its own daemon and two
-    /// machines routinely have a project of the same name open — the same
-    /// reason [`AllAgentRow`] carries `workspace_id` beside the name.
-    spaces: BTreeSet<(String, SessionId)>,
+    /// Projects whose agents are hidden, by [`crate::views::key`]: the machine,
+    /// then the folder.
+    spaces: BTreeSet<String>,
+    /// Projects whose worktrees are hidden, by machine and the repository's
+    /// key, spelled the same way.
+    projects: BTreeSet<String>,
     /// Machines showing their whole SYSTEM gauge stack in COMPUTE, by label.
     ///
     /// The inverse sense of the other two: a machine is a summary row until it
@@ -2748,8 +2824,36 @@ impl Folds {
         self.machines.contains(label)
     }
 
-    pub fn space_folded(&self, machine: &str, id: SessionId) -> bool {
-        self.spaces.contains(&(machine.to_string(), id))
+    /// The folds `[booth]` holds.
+    pub fn from_config(c: &crate::config::BoothConfig) -> Self {
+        let set = |v: &[String]| v.iter().cloned().collect();
+        Folds {
+            machines: set(&c.folded_machines),
+            spaces: set(&c.folded),
+            projects: set(&c.folded_projects),
+            expanded: BTreeSet::new(),
+        }
+    }
+
+    /// What of this is remembered, under the `[booth]` key each is kept in.
+    pub fn remembered(&self) -> [(&'static str, &BTreeSet<String>); 3] {
+        [
+            ("folded_machines", &self.machines),
+            ("folded_projects", &self.projects),
+            ("folded", &self.spaces),
+        ]
+    }
+
+    pub fn space_folded(&self, machine: &str, cwd: &str) -> bool {
+        self.spaces.contains(&crate::views::key(Some(machine), cwd))
+    }
+
+    pub fn project_folded(&self, machine: &str, key: &str) -> bool {
+        self.projects.contains(&crate::views::key(Some(machine), key))
+    }
+
+    pub fn toggle_project(&mut self, machine: &str, key: &str) {
+        toggle(&mut self.projects, crate::views::key(Some(machine), key));
     }
 
     pub fn machine_expanded(&self, label: &str) -> bool {
@@ -2760,8 +2864,8 @@ impl Folds {
         toggle(&mut self.machines, label.to_string());
     }
 
-    pub fn toggle_space(&mut self, machine: &str, id: SessionId) {
-        toggle(&mut self.spaces, (machine.to_string(), id));
+    pub fn toggle_space(&mut self, machine: &str, cwd: &str) {
+        toggle(&mut self.spaces, crate::views::key(Some(machine), cwd));
     }
 
     pub fn toggle_expanded(&mut self, label: &str) {
@@ -2774,13 +2878,14 @@ impl Folds {
     /// the reading the key exists for — every machine, every project, what is
     /// running in each, in one screen. Folding the machines as well would hide
     /// the projects it is there to show you.
-    pub fn toggle_all_spaces(&mut self, every: &[(String, SessionId)]) {
+    pub fn toggle_all_spaces(&mut self, every: &[String]) {
         if every.iter().all(|k| self.spaces.contains(k)) {
             self.spaces.clear();
         } else {
             self.spaces = every.iter().cloned().collect();
         }
         self.machines.clear();
+        self.projects.clear();
     }
 }
 
@@ -2868,6 +2973,9 @@ impl FleetOrder {
 pub struct Ranking {
     pub spaces: Vec<(String, SessionId)>,
     pub agents: Vec<(String, SessionId, PaneId)>,
+    /// Which of `spaces` are worktrees of a project drawn as one, by its key —
+    /// they move together, and among themselves.
+    pub trees: Vec<((String, SessionId), String)>,
 }
 
 impl Ranking {
@@ -2877,17 +2985,55 @@ impl Ranking {
         let mut out = Ranking::default();
         for row in rows {
             match row {
-                BoothRow::Space { space, machine, .. } => {
+                BoothRow::Space { space, machine, tree, .. } => {
                     out.spaces.push((machine.to_string(), space.id));
+                    if let Some(c) = space.checkout.filter(|_| *tree) {
+                        out.trees.push(((machine.to_string(), space.id), c.key.clone()));
+                    }
                 }
                 BoothRow::Agent { row, .. } => {
                     let machine = machines.get(row.daemon).map_or("", |m| m.label);
                     out.agents.push((machine.to_string(), row.workspace_id, row.agent.pane));
                 }
-                BoothRow::Machine { .. } => {}
+                BoothRow::Machine { .. } | BoothRow::Project { .. } | BoothRow::Closed { .. } => {}
             }
         }
         out
+    }
+
+    fn tree_key(&self, i: usize) -> Option<&str> {
+        self.trees.iter().find(|(s, _)| *s == self.spaces[i]).map(|(_, k)| k.as_str())
+    }
+
+    /// Moves a whole project — one workspace, or every worktree of one — past
+    /// its neighbour on the same machine.
+    fn nudge_project(&mut self, machine: &str, id: SessionId, delta: isize) -> bool {
+        let mut units: Vec<Vec<usize>> = Vec::new();
+        for i in 0..self.spaces.len() {
+            let same = |u: &Vec<usize>| {
+                self.spaces[u[0]].0 == self.spaces[i].0
+                    && self.tree_key(i).is_some()
+                    && self.tree_key(u[0]) == self.tree_key(i)
+            };
+            match units.iter_mut().find(|u| same(u)) {
+                Some(u) => u.push(i),
+                None => units.push(vec![i]),
+            }
+        }
+        let me = |u: &Vec<usize>| {
+            u.iter().any(|&i| self.spaces[i].0 == machine && self.spaces[i].1 == id)
+        };
+        let Some(at) = units.iter().position(me) else { return false };
+        let here = |u: &Vec<usize>| self.spaces[u[0]].0 == machine;
+        let to = if delta < 0 {
+            (0..at).rev().find(|&u| here(&units[u]))
+        } else {
+            (at + 1..units.len()).find(|&u| here(&units[u]))
+        };
+        let Some(to) = to else { return false };
+        units.swap(at, to);
+        self.spaces = units.concat().into_iter().map(|i| self.spaces[i].clone()).collect();
+        true
     }
 
     fn space_at(&self, machine: &str, id: SessionId) -> usize {
@@ -2917,13 +3063,24 @@ impl Ranking {
             }
         };
         match row {
+            BoothRow::Space { space, machine, tree: false, .. }
+            | BoothRow::Project { space, machine, .. } => {
+                self.nudge_project(machine, space.id, delta)
+            }
+            // Among its project's worktrees. The main checkout stays first.
             BoothRow::Space { space, machine, .. } => {
+                let main = space.checkout.map(|c| c.is_main);
                 let Some(i) = self.spaces.iter().position(|(m, s)| m == machine && *s == space.id)
                 else {
                     return false;
                 };
-                let spaces = &self.spaces;
-                let Some(j) = step(spaces.len(), i, &|j| spaces[j].0 == *machine) else {
+                if main == Some(true) {
+                    return false;
+                }
+                let key = self.tree_key(i);
+                let Some(j) = step(self.spaces.len(), i, &|j| {
+                    self.spaces[j].0 == *machine && self.tree_key(j) == key
+                }) else {
                     return false;
                 };
                 self.spaces.swap(i, j);
@@ -2942,7 +3099,7 @@ impl Ranking {
                 self.agents.swap(i, j);
                 true
             }
-            BoothRow::Machine { .. } => false,
+            BoothRow::Machine { .. } | BoothRow::Closed { .. } => false,
         }
     }
 }
@@ -3011,6 +3168,7 @@ impl Arrange {
         ranked.sort_by_key(|(k, _)| *k);
         agents.sort_by_key(|(k, _)| *k);
         self.snapshot = Ranking {
+            trees: Vec::new(),
             spaces: ranked.into_iter().map(|(_, s)| s).collect(),
             agents: agents.into_iter().map(|(_, a)| a).collect(),
         };
@@ -3297,6 +3455,9 @@ pub struct Theme {
     pub ok: Color,
     pub attention: Color,
     pub danger: Color,
+    pub project: Color,
+    pub project_band: Color,
+    pub worktree: Color,
     pub status_bg: Color,
     pub status_fg: Color,
 }
@@ -3325,6 +3486,9 @@ impl Theme {
             ok: to_ratatui(p.ok),
             attention: to_ratatui(p.attention),
             danger: to_ratatui(p.danger),
+            project: to_ratatui(p.project),
+            project_band: to_ratatui(p.project_band),
+            worktree: to_ratatui(p.worktree),
             status_bg: to_ratatui(p.status_bg),
             status_fg: to_ratatui(p.status_fg),
         }
@@ -3842,6 +4006,10 @@ fn overlay_layout(cols: u16, rows: u16, overlay: &Overlay) -> OverlayRows {
     if matches!(overlay, Overlay::List(list) if list.kind == ListKind::Space) {
         want_w = want_w.max(36);
     }
+    // Held wide, so the box does not breathe with every letter typed into it.
+    if matches!(overlay, Overlay::Worktrees(_)) {
+        want_w = want_w.max(56);
+    }
     let w = want_w.min(cols.saturating_sub(4)).max(12);
     let h = (o.lines.len() as u16 + 2).min(rows.saturating_sub(4)).max(3);
     let anchor = match overlay {
@@ -3951,6 +4119,10 @@ fn overlay_rows(overlay: &Overlay) -> OverlayRows {
             // The caret sits after the `/`, so its column is one past the
             // character index.
             (" FIND ".to_string(), lines, sel, Some((0usize, f.cursor + 1)))
+        }
+        Overlay::Worktrees(w) => {
+            let (lines, sel) = w.lines();
+            (format!(" WORKTREE in {} ", w.project), lines, sel, Some((0usize, w.cursor + 6)))
         }
         // Drawn and hit-tested by `dialog`, which has its own layout; this arm
         // exists so the match stays exhaustive.
@@ -4396,28 +4568,88 @@ pub fn booth_rows<'a>(
         if folded {
             continue;
         }
-        for space in mine {
-            let folded = folds.space_folded(m.label, space.id);
-            out.push(BoothRow::Space { space: *space, machine: m.label, folded });
-            if folded {
-                continue;
-            }
-            // `sel` stays the agent's place in the fleet list, whatever the
-            // order: it is an identity, and only the row it is drawn on moves.
-            let mut idx: Vec<usize> = (0..space.agents.len()).collect();
-            arrange.sort_agents(m.label, space, &mut idx);
-            for (i, depth, trail, last) in nest_agents(space, &idx) {
-                out.push(BoothRow::Agent {
-                    row: space.agents[i],
-                    sel: space.first + i,
-                    depth,
-                    trail,
-                    last,
+        for group in projects_of(mine) {
+            let tree = group.len() > 1;
+            if let (true, Some(c)) = (tree, group[0].checkout) {
+                let folded = folds.project_folded(m.label, &c.key);
+                out.push(BoothRow::Project {
+                    space: *group[0],
+                    machine: m.label,
+                    trees: group.len(),
+                    folded,
+                    news: group
+                        .iter()
+                        .flat_map(|s| s.agents.iter())
+                        .map(|a| agent_news(a.agent))
+                        .max()
+                        .unwrap_or(FleetNews::Nothing),
+                    preview: loudest(&group),
                 });
+                if folded {
+                    continue;
+                }
+            }
+            for space in &group {
+                push_space(&mut out, space, m.label, tree, folds, arrange);
+            }
+            let count = group[0].checkout.map_or(0, |c| c.closed.len());
+            if tree && count > 0 {
+                out.push(BoothRow::Closed { space: *group[0], machine: m.label, count });
             }
         }
     }
     out
+}
+
+/// `spaces` gathered into projects: the checkouts of one repository together,
+/// where the first of them was, with the main one ahead of the rest.
+fn projects_of<'b, 'a>(spaces: Vec<&'b SpaceRow<'a>>) -> Vec<Vec<&'b SpaceRow<'a>>> {
+    let mut out: Vec<Vec<&'b SpaceRow<'a>>> = Vec::new();
+    for s in spaces {
+        let key = s.checkout.map(|c| &c.key);
+        match out.iter_mut().find(|g| key.is_some() && g[0].checkout.map(|c| &c.key) == key) {
+            Some(g) => g.push(s),
+            None => out.push(vec![s]),
+        }
+    }
+    for g in &mut out {
+        g.sort_by_key(|s| !s.is_main());
+    }
+    out
+}
+
+/// The agent in these workspaces that most needs you, as an index into the
+/// fleet list. Stable, for the reason [`booth_preview`] gives.
+fn loudest(spaces: &[&SpaceRow<'_>]) -> Option<usize> {
+    spaces
+        .iter()
+        .flat_map(|s| s.agents.iter().enumerate().map(|(i, a)| (s.first + i, a)))
+        .min_by_key(|(_, a)| need_rank(a.agent).unwrap_or(u8::MAX))
+        .map(|(i, _)| i)
+}
+
+/// One workspace's row and, unless it is folded, its agents'.
+fn push_space<'a>(
+    out: &mut Vec<BoothRow<'a>>,
+    space: &SpaceRow<'a>,
+    machine: &'a str,
+    tree: bool,
+    folds: &Folds,
+    arrange: &Arrange,
+) {
+    let folded = folds.space_folded(machine, space.cwd);
+    out.push(BoothRow::Space { space: *space, machine, folded, tree });
+    if folded {
+        return;
+    }
+    // `sel` stays the agent's place in the fleet list, whatever the order: it
+    // is an identity, and only the row it is drawn on moves.
+    let mut idx: Vec<usize> = (0..space.agents.len()).collect();
+    arrange.sort_agents(machine, space, &mut idx);
+    for (i, depth, trail, last) in nest_agents(space, &idx) {
+        let sel = space.first + i;
+        out.push(BoothRow::Agent { row: space.agents[i], sel, depth, trail, last, tree });
+    }
 }
 
 /// A project's agents with each subagent right under the agent that spawned it,
@@ -4624,15 +4856,16 @@ pub fn tab_order(view: &View, tabs: usize) -> Vec<usize> {
 /// itself, an agent's project, or a machine's first project.
 pub fn booth_row_tab(rows: &[BoothRow<'_>], spaces: &[SpaceRow<'_>], sel: usize) -> Option<usize> {
     match rows.get(sel)? {
-        BoothRow::Space { space, .. } => Some(space.tab),
+        BoothRow::Space { space, .. }
+        | BoothRow::Project { space, .. }
+        | BoothRow::Closed { space, .. } => Some(space.tab),
         BoothRow::Agent { row, .. } => spaces
             .iter()
             .find(|s| s.daemon == row.daemon && s.id == row.workspace_id)
             .map(|s| s.tab),
         BoothRow::Machine { .. } => rows[sel + 1..].iter().find_map(|r| match r {
-            BoothRow::Space { space, .. } => Some(space.tab),
-            BoothRow::Machine { .. } => None,
-            BoothRow::Agent { .. } => None,
+            BoothRow::Space { space, .. } | BoothRow::Project { space, .. } => Some(space.tab),
+            _ => None,
         }),
     }
 }
@@ -4664,13 +4897,9 @@ pub fn booth_selected(rows: &[BoothRow<'_>], sel: usize) -> Option<usize> {
 pub fn booth_preview(rows: &[BoothRow<'_>], sel: usize) -> Option<usize> {
     match rows.get(sel)? {
         BoothRow::Agent { sel, .. } => Some(*sel),
-        BoothRow::Space { space, .. } => space
-            .agents
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, a)| need_rank(a.agent).unwrap_or(u8::MAX))
-            .map(|(i, _)| space.first + i),
-        BoothRow::Machine { .. } => None,
+        BoothRow::Space { space, .. } => loudest(&[space]),
+        BoothRow::Project { preview, .. } => *preview,
+        BoothRow::Machine { .. } | BoothRow::Closed { .. } => None,
     }
 }
 
@@ -4690,7 +4919,15 @@ pub fn booth_preview(rows: &[BoothRow<'_>], sel: usize) -> Option<usize> {
 pub enum FleetKey {
     Machine(String),
     Space(String, SessionId),
+    /// By its repository's key.
+    Project(String, String),
+    Closed(String, String),
     Agent(usize, PaneId),
+}
+
+/// The key of the repository a workspace is a checkout of.
+pub fn repo_key(space: &SpaceRow<'_>) -> String {
+    space.checkout.map(|c| c.key.clone()).unwrap_or_default()
 }
 
 impl FleetKey {
@@ -4698,6 +4935,12 @@ impl FleetKey {
         match row {
             BoothRow::Machine { label, .. } => Self::Machine((*label).to_string()),
             BoothRow::Space { space, machine, .. } => Self::Space((*machine).to_string(), space.id),
+            BoothRow::Project { space, machine, .. } => {
+                Self::Project((*machine).to_string(), repo_key(space))
+            }
+            BoothRow::Closed { space, machine, .. } => {
+                Self::Closed((*machine).to_string(), repo_key(space))
+            }
             BoothRow::Agent { row, .. } => Self::Agent(row.daemon, row.agent.pane),
         }
     }
@@ -4744,13 +4987,10 @@ impl FleetAnchor {
 
 /// Every project on every machine, as fold keys — what `Z` needs to decide
 /// whether it is folding or unfolding.
-pub fn booth_space_keys(
-    spaces: &[SpaceRow<'_>],
-    machines: &[MachineRow<'_>],
-) -> Vec<(String, SessionId)> {
+pub fn booth_space_keys(spaces: &[SpaceRow<'_>], machines: &[MachineRow<'_>]) -> Vec<String> {
     spaces
         .iter()
-        .filter_map(|s| machines.get(s.daemon).map(|m| (m.label.to_string(), s.id)))
+        .filter_map(|s| machines.get(s.daemon).map(|m| crate::views::key(Some(m.label), s.cwd)))
         .collect()
 }
 
@@ -4781,32 +5021,23 @@ fn need_rank(a: &AgentDto) -> Option<u8> {
 
 /// Tree connectors share the existing indentation cells, so action spans do
 /// not move. Hidden children never leave dangling branches after folding.
-fn fleet_spines(rows: &[BoothRow<'_>]) -> Vec<&'static str> {
-    let mut spines = vec![""; rows.len()];
-    let mut next_machine = rows.len();
-    let mut next_space = None;
-    for i in (0..rows.len()).rev() {
-        match rows[i] {
-            BoothRow::Machine { .. } => {
-                next_machine = i;
-                next_space = None;
-            }
-            BoothRow::Space { .. } => {
-                let last = next_space.is_none();
-                let end = next_space.unwrap_or(next_machine);
-                spines[i] = if last { "└─" } else { "├─" };
-                for (j, spine) in spines.iter_mut().enumerate().take(end).skip(i + 1) {
-                    *spine = match (last, j + 1 == end) {
-                        (false, false) => "│ ├─",
-                        (false, true) => "│ └─",
-                        (true, false) => "  ├─",
-                        (true, true) => "  └─",
-                    };
-                }
-                next_space = Some(i);
-            }
-            BoothRow::Agent { .. } => {}
+fn fleet_spines(rows: &[BoothRow<'_>]) -> Vec<String> {
+    let mut spines = vec![String::new(); rows.len()];
+    // Whether another row at this level comes further down, before the branch
+    // it is on ends. Read from the bottom, so it is known before it is drawn.
+    let mut more = [false; 4];
+    for (row, spine) in rows.iter().zip(&mut spines).rev() {
+        let level = row.level();
+        for (l, more) in more.iter().enumerate().take(level + 1).skip(1) {
+            spine.push_str(match (l == level, more) {
+                (true, true) => "├─",
+                (true, false) => "└─",
+                (false, true) => "│ ",
+                (false, false) => "  ",
+            });
         }
+        more[level] = level > 0;
+        more[level + 1..].fill(false);
     }
     spines
 }
@@ -4841,6 +5072,8 @@ enum TagInk {
     Role,
     Label,
     Origin,
+    /// The worktree it was moved from.
+    Moved,
 }
 
 /// A role's colour. One slot each, so a fleet sorted by eye reads by colour
@@ -4904,6 +5137,7 @@ fn put_tags(
         let pen = match kind {
             TagInk::Label if word.starts_with('+') => Pen::new(theme.muted, bg),
             TagInk::Label => Pen::new(label_color(word, theme), bg),
+            TagInk::Moved => Pen::new(theme.worktree, bg),
             _ => Pen::new(theme.faint, bg),
         };
         put_str(buf, x, y, t, bound, pen);
@@ -4933,7 +5167,18 @@ fn short_role(r: &str) -> String {
 /// of them, then the origin, then the count, then the role.
 fn fleet_tags(agent: &AgentDto, room: usize) -> Vec<(String, TagInk)> {
     let role = agent.role.as_deref().map(|r| (format!(" {} ", short_role(r)), TagInk::Role));
-    let origin = agent.origin.clone().map(|o| (o, TagInk::Origin));
+    // Where it came from outranks who started it: an agent listed away from the
+    // folder it runs in is the one thing its row would otherwise get wrong.
+    let origin = match &agent.moved_from {
+        // The bare word where the name does not fit: that it moved is the half
+        // the row must not lose.
+        Some(from) => {
+            let full = format!("from {from}");
+            let fits = full.chars().count() <= room;
+            Some((if fits { full } else { "moved".into() }, TagInk::Moved))
+        }
+        None => agent.origin.clone().map(|o| (o, TagInk::Origin)),
+    };
     let labels: Vec<_> = agent.labels.iter().map(|l| (format!("#{l}"), TagInk::Label)).collect();
     let count =
         (!agent.labels.is_empty()).then(|| (format!("+{}", agent.labels.len()), TagInk::Label));
@@ -5060,23 +5305,32 @@ pub fn fleet_cursor_row(view: &View, row: usize) -> bool {
 /// the agents' `↗ ✕` below them and never move. The name takes what is left,
 /// and `no agents` goes before it is squeezed below [`FLEET_MIN_NAME`].
 pub fn space_layout(area: LRect, space: &SpaceRow<'_>, _folded: bool, cursor: bool) -> SpaceLayout {
+    let note = if space.agents.is_empty() { FLEET_NO_AGENTS } else { "" };
+    // What the name will not go below. A *short* name is not squeezed at all,
+    // which is the point of the `min`.
+    let keep = (space.name.chars().count() as u16).min(FLEET_MIN_NAME);
+    lay_out_row(area, keep, note, true, cursor)
+}
+
+/// [`space_layout`] for any row that is a name, a note and buttons. `place` is
+/// false for one that is nowhere to go to or close, and has only its `+`.
+///
+/// `keep` is how many cells the name holds on to before the note goes.
+fn lay_out_row(area: LRect, keep: u16, note: &str, place: bool, cursor: bool) -> SpaceLayout {
     let mark_x = area.x + FLEET_INDENT;
     let name_x = mark_x + 2;
     let fits = fleet_controls_fit(area);
     let add = fits.then(|| ((area.right() - 5, area.right() - 4), FLEET_ADD_LABEL.to_string()));
-    let open = fleet_open_span(area);
-    let close = (fits && cursor).then(|| (area.right() - 1, area.right()));
+    let open = fleet_open_span(area).filter(|_| place);
+    let close = (fits && cursor && place).then(|| (area.right() - 1, area.right()));
     let mut cur = match add {
         Some(((x, _), _)) => x - 1,
         None => area.right(),
     };
 
-    // What the name will not go below. A *short* name is not squeezed at all,
-    // which is the point of the `min`.
-    let reserve = (space.name.chars().count() as u16).min(FLEET_MIN_NAME);
-    let want = if space.agents.is_empty() { FLEET_NO_AGENTS.chars().count() as u16 } else { 0 };
-    let avail = cur.saturating_sub(name_x + reserve);
-    // `want > 0` matters: a project with agents asks for nothing here, and
+    let want = note.chars().count() as u16;
+    let avail = cur.saturating_sub(name_x + keep);
+    // `want > 0` matters: a row with no note asks for nothing here, and
     // `0 < avail` would otherwise give it a span of gap.
     let content = (want > 0 && want < avail).then(|| {
         cur -= want;
@@ -5087,6 +5341,75 @@ pub fn space_layout(area: LRect, space: &SpaceRow<'_>, _folded: bool, cursor: bo
 
     let name_end = cur.max(name_x);
     SpaceLayout { mark_x, name: (name_x, name_end), content, open, add, close }
+}
+
+/// A project's, a worktree's or the not-open row, resolved to what it says and
+/// where. `None` for a machine or an agent, which lay themselves out.
+///
+/// The painter and the hit-test both come here, so a press lands on what is
+/// drawn.
+pub struct TreeRow {
+    pub name: String,
+    pub note: String,
+    pub layout: SpaceLayout,
+    /// Its fold mark, on a row that folds.
+    pub folded: Option<bool>,
+}
+
+pub fn tree_row(area: LRect, row: &BoothRow<'_>, cursor: bool) -> Option<TreeRow> {
+    let under = LRect::new(
+        area.x + FLEET_INDENT,
+        area.y,
+        area.width.saturating_sub(FLEET_INDENT),
+        area.height,
+    );
+    let (area, name, note, place, folded) = match row {
+        BoothRow::Space { space, folded, tree: false, .. } => {
+            return Some(TreeRow {
+                name: space.name.to_string(),
+                note: FLEET_NO_AGENTS.to_string(),
+                layout: space_layout(area, space, *folded, cursor),
+                folded: Some(*folded),
+            });
+        }
+        BoothRow::Space { space, folded, .. } => {
+            (under, space.tree_name(), tree_note(space), true, Some(*folded))
+        }
+        BoothRow::Project { space, trees, folded, .. } => {
+            let name = space.checkout.map_or(space.name, |c| &c.project).to_string();
+            (area, name, format!("{trees} worktrees"), true, Some(*folded))
+        }
+        BoothRow::Closed { count, .. } => {
+            // Shortened rather than scrolled: the number is what it is for.
+            let full = format!("{count} more not open…");
+            let room = under.width.saturating_sub(FLEET_INDENT + 2 + 6) as usize;
+            let name = if full.chars().count() <= room { full } else { format!("{count} more…") };
+            (under, name, String::new(), false, None)
+        }
+        BoothRow::Machine { .. } | BoothRow::Agent { .. } => return None,
+    };
+    // Branches of one project start alike, so a worktree's name is the last
+    // thing its row gives up.
+    let keep = name.chars().count() as u16;
+    let layout = lay_out_row(area, keep, &note, place, cursor);
+    Some(TreeRow { name, note, layout, folded })
+}
+
+/// What a worktree has in it: files changed, commits not pushed — or, with
+/// neither, that nothing is running there.
+fn tree_note(space: &SpaceRow<'_>) -> String {
+    let ahead = space.checkout.map_or(0, |c| c.ahead);
+    let mut parts = Vec::new();
+    if space.changes > 0 {
+        parts.push(format!("±{}", space.changes));
+    }
+    if ahead > 0 {
+        parts.push(format!("↑{ahead}"));
+    }
+    if parts.is_empty() && space.agents.is_empty() {
+        return FLEET_NO_AGENTS.to_string();
+    }
+    parts.join(" ")
 }
 
 /// What one fleet row has for you, for the scrollbar's map.
@@ -5115,6 +5438,7 @@ fn agent_news(a: &AgentDto) -> FleetNews {
 fn row_news(row: &BoothRow<'_>) -> FleetNews {
     match row {
         BoothRow::Agent { row, .. } => agent_news(row.agent),
+        BoothRow::Project { news, folded: true, .. } => *news,
         BoothRow::Space { space, folded: true, .. } => {
             space.agents.iter().map(|a| agent_news(a.agent)).max().unwrap_or(FleetNews::Nothing)
         }
@@ -5355,30 +5679,51 @@ fn draw_booth_page(
                             put_str(buf, ax, y, FLEET_ADD_LABEL, ae, pen);
                         }
                     }
-                    BoothRow::Space { space, folded, .. } => {
-                        let bg = theme.row_bg(cursor);
+                    BoothRow::Space { .. } | BoothRow::Project { .. } | BoothRow::Closed { .. } => {
+                        let Some(t) = tree_row(area, row, cursor) else { continue };
+                        let tree = row.level() == 2;
+                        // The project's band is what holds its worktrees
+                        // together at a glance; the cursor's own ground wins.
+                        let bg = match (cursor, tree) {
+                            (false, false) => theme.project_band,
+                            _ => theme.row_bg(cursor),
+                        };
                         fill_row(buf, area.x, y, bound, bg);
-                        put_str(buf, area.x, y, spines[first + i], bound, Pen::new(theme.rule, bg));
-                        let l = space_layout(area, space, *folded, cursor);
                         put_str(
                             buf,
-                            l.mark_x,
+                            area.x,
                             y,
-                            if *folded { ">" } else { "v" },
+                            &spines[first + i],
                             bound,
-                            Pen::new(theme.faint, bg),
+                            Pen::new(theme.rule, bg),
                         );
+                        let l = t.layout;
+                        if let Some(folded) = t.folded {
+                            // A fold hides rows, never a question: the mark
+                            // takes the colour of the loudest thing behind it.
+                            let fg = match row_news(row) {
+                                FleetNews::Ask => theme.danger,
+                                FleetNews::New => theme.info,
+                                FleetNews::Nothing => theme.faint,
+                            };
+                            let mark = if folded { ">" } else { "v" };
+                            put_str(buf, l.mark_x, y, mark, bound, Pen::new(fg, bg));
+                        }
                         let (nx, ne) = l.name;
                         let (text, moving) =
-                            marquee(space.name, ne.saturating_sub(nx) as usize, view.tick);
+                            marquee(&t.name, ne.saturating_sub(nx) as usize, view.tick);
                         out.wants_anim |= moving;
-                        // The name is brighter than a header used to be,
-                        // because it is now the thing you press to go there.
-                        put_str(buf, nx, y, &text, ne, Pen::new(theme.ink, bg));
-                        // Empty projects say why they have no child rows. The
-                        // word is dropped rather than cut when it cannot fit.
+                        let pen = match row {
+                            BoothRow::Closed { .. } => Pen::new(theme.muted, bg),
+                            _ if tree => Pen::new(theme.worktree, bg),
+                            _ => Pen { fg: theme.project, bg, bold: true },
+                        };
+                        put_str(buf, nx, y, &text, ne, pen);
+                        // Dropped rather than cut when it cannot fit.
                         if let Some((cx, ce)) = l.content {
-                            put_str(buf, cx, y, FLEET_NO_AGENTS, ce, Pen::new(theme.faint, bg));
+                            let changed = tree && t.note.starts_with('±');
+                            let fg = if changed { theme.attention } else { theme.faint };
+                            put_str(buf, cx, y, &t.note, ce, Pen::new(fg, bg));
                         }
                         // Brighter on the row the cursor is on: the buttons
                         // that answer the keys are the ones that look
@@ -5406,8 +5751,8 @@ fn draw_booth_page(
                             put_str(buf, cx, y, FLEET_CLOSE_LABEL, ce, pen);
                         }
                     }
-                    BoothRow::Agent { row, sel, depth, trail, last } => {
-                        let a = row.agent;
+                    BoothRow::Agent { row: agent, sel, depth, trail, last, .. } => {
+                        let a = agent.agent;
                         let (icon, role, bold, animating) =
                             booth_icon(a.state, a.exited, a.unread, view.fast_tick);
                         let color = theme.role(role);
@@ -5417,9 +5762,10 @@ fn draw_booth_page(
                         // project header or the keyboard is inside the stage.
                         let bg = theme.row_bg(cursor || Some(*sel) == preview);
                         fill_row(buf, area.x, y, bound, bg);
-                        put_str(buf, area.x, y, spines[first + i], bound, Pen::new(theme.rule, bg));
+                        let spine = &spines[first + i];
+                        put_str(buf, area.x, y, spine, bound, Pen::new(theme.rule, bg));
                         let branch = agent_branch(*depth, *trail, *last);
-                        let bx = area.x + FLEET_INDENT * 2;
+                        let bx = area.x + FLEET_INDENT * row.level() as u16;
                         // A subagent hangs off its parent's icon: the first
                         // level of the tree is the parent's own column.
                         let x = bx + branch.chars().count() as u16;
@@ -9341,6 +9687,8 @@ pub const BOOTH_KEYS: &[(&str, &str)] = &[
     ("J K", "move the row, in your own order"),
     ("enter", "go there: the agent, or the project"),
     ("a", "start an agent · on a machine, a folder"),
+    ("w", "a worktree: go to one, or make one"),
+    ("M", "move the agent to another worktree"),
     ("A", "pick which agent"),
     ("x", "end the row · a project asks first"),
     ("F", "fork the agent: a copy of its chat"),
@@ -9993,12 +10341,24 @@ mod tests {
     /// two on `local`, one on `gpu-box`, and `notes` — open with nothing running
     /// in it, which is the row the agent list cannot produce and the reason the
     /// fleet is built from the tab list instead.
+    fn cwd_of(name: &str) -> &'static str {
+        match name {
+            "butai" => "/butai",
+            "caliper" => "/caliper",
+            "notes" => "/notes",
+            _ => "/elsewhere",
+        }
+    }
+
     fn booth_spaces<'a>(all: &'a [AllAgentRow<'a>]) -> Vec<SpaceRow<'a>> {
         let mut tab = 0;
         let mut space = |name, id, daemon, first, n: usize, preferred| {
             tab += 1;
             SpaceRow {
+                changes: 0,
+                checkout: None,
                 name,
+                cwd: cwd_of(name),
                 id: SessionId(id),
                 daemon,
                 agents: &all[first..first + n],
@@ -10059,12 +10419,15 @@ mod tests {
         let ms = machines(&sys, &all);
         let spaces = [SpaceRow {
             name: "butai",
+            cwd: "/butai",
             id: SessionId(1),
             daemon: 0,
             agents: &all,
             first: 0,
             preferred: None,
             tab: 0,
+            checkout: None,
+            changes: 0,
         }];
         let rows = booth_rows(&spaces, &ms, &Folds::default(), &Arrange::default());
         let tree: Vec<(String, u16, bool)> = rows
@@ -10383,12 +10746,15 @@ mod tests {
             let spaces: Vec<SpaceRow<'_>> = (0..3)
                 .map(|d| SpaceRow {
                     name: "proj",
+                    cwd: "/proj",
                     id: SessionId(1),
                     daemon: d,
                     agents: &all[d..d + 1],
                     first: d,
                     preferred: None,
                     tab: d,
+                    checkout: None,
+                    changes: 0,
                 })
                 .collect();
             // An agent row's fleet index differs between the two orders by
@@ -10427,10 +10793,112 @@ mod tests {
         rows.iter()
             .map(|r| match r {
                 BoothRow::Machine { label, .. } => format!("machine:{label}"),
-                BoothRow::Space { space, .. } => format!("space:{}", space.name),
+                BoothRow::Space { space, tree: false, .. } => format!("space:{}", space.name),
+                BoothRow::Space { space, .. } => format!("tree:{}", space.tree_name()),
+                BoothRow::Project { trees, .. } => format!("project:{trees}"),
+                BoothRow::Closed { count, .. } => format!("closed:{count}"),
                 BoothRow::Agent { row, sel, .. } => format!("agent:{}:{sel}", row.agent.title),
             })
             .collect()
+    }
+
+    fn checkout(branch: &str, closed: usize) -> CheckoutDto {
+        CheckoutDto {
+            key: "/code/butai/.git".into(),
+            project: "butai".into(),
+            is_main: branch == "main",
+            branch: Some(branch.into()),
+            head: "d6f5858".into(),
+            ahead: 0,
+            closed: (0..closed)
+                .map(|i| butai_protocol::api::ClosedWorktreeDto {
+                    path: format!("/code/butai-{i}"),
+                    branch: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Two checkouts of one repository are one project with a row for each;
+    /// one is a plain project however many more are on disk.
+    #[test]
+    fn worktrees_are_a_layer_only_once_a_second_one_is_open() {
+        let sys = SysDto::default();
+        let agents = [
+            agent(1, "one", AgentState::Idle),
+            agent(2, "two", AgentState::Waiting),
+            agent(3, "three", AgentState::Idle),
+        ];
+        let all: Vec<AllAgentRow<'_>> = agents
+            .iter()
+            .enumerate()
+            .map(|(i, agent)| AllAgentRow {
+                workspace: "w",
+                workspace_id: SessionId(i as u64 + 1),
+                agent,
+                host: None,
+                daemon: 0,
+            })
+            .collect();
+        let ms = &machines(&sys, &all)[..1];
+        let (main, fold) = (checkout("main", 2), checkout("fold", 2));
+        // The worktree was opened first and `notes` between them: the project
+        // stands where its first checkout was, with the main one on top.
+        let space = |i: usize, name, checkout| SpaceRow {
+            name,
+            cwd: name,
+            id: SessionId(i as u64 + 1),
+            daemon: 0,
+            agents: &all[i..i + 1],
+            first: i,
+            preferred: None,
+            tab: i,
+            checkout,
+            changes: 0,
+        };
+        let spaces = [
+            space(0, "butai-fold", Some(&fold)),
+            space(1, "notes", None),
+            space(2, "butai", Some(&main)),
+        ];
+        let mut folds = Folds::default();
+        let mut arrange = Arrange::default();
+        let rows = booth_rows(&spaces, ms, &folds, &arrange);
+        let machine = shape(&rows)[0].clone();
+        assert_eq!(
+            shape(&rows)[1..],
+            [
+                "project:2",
+                "tree:main",
+                "agent:three:2",
+                "tree:fold",
+                "agent:one:0",
+                "closed:2",
+                "space:notes",
+                "agent:two:1",
+            ]
+        );
+        assert_eq!(
+            fleet_spines(&rows)[1..],
+            ["├─", "│ ├─", "│ │ └─", "│ ├─", "│ │ └─", "│ └─", "└─", "  └─"]
+        );
+
+        // `J` takes the whole project past `notes`, and only that.
+        arrange.order = FleetOrder::Custom;
+        arrange.custom = Ranking::of(&rows, ms);
+        assert!(!arrange.custom.nudge(&rows[2], ms, 1), "the main checkout stays first");
+        assert!(!arrange.custom.nudge(&rows[4], ms, 1), "a worktree left its project");
+        assert!(arrange.custom.nudge(&rows[1], ms, 1));
+        assert_eq!(shape(&booth_rows(&spaces, ms, &folds, &arrange))[1], "space:notes");
+
+        folds.toggle_project(ms[0].label, &main.key);
+        let rows = booth_rows(&spaces, ms, &folds, &Arrange::default());
+        assert_eq!(shape(&rows)[1..], ["project:2", "space:notes", "agent:two:1"]);
+
+        // Close the worktree and it is the row it was before there was one.
+        let alone = [space(2, "butai", Some(&main))];
+        let rows = booth_rows(&alone, ms, &Folds::default(), &Arrange::default());
+        assert_eq!(shape(&rows), [machine.as_str(), "space:butai", "agent:three:2"]);
     }
 
     /// The fleet list moves only when the cursor comes within the margin of an
@@ -10476,12 +10944,15 @@ mod tests {
         let ms = vec![MachineRow { label: "local", sys: &sys, agents: 20, live: true }];
         let spaces = vec![SpaceRow {
             name: "butai",
+            cwd: "/butai",
             id: SessionId(1),
             daemon: 0,
             agents: &all,
             first: 0,
             preferred: None,
             tab: 0,
+            checkout: None,
+            changes: 0,
         }];
         let rows = booth_rows(&spaces, &ms, &Folds::default(), &Arrange::default());
         let view = View { page: Page::Booth, ..Default::default() };
@@ -10496,7 +10967,7 @@ mod tests {
         assert!(map[0].shown, "the window starts at the top");
         // Folding the project keeps its news on the map, on the project's row.
         let mut folds = Folds::default();
-        folds.toggle_space("local", SessionId(1));
+        folds.toggle_space("local", "/butai");
         let folded = booth_rows(&spaces, &ms, &folds, &Arrange::default());
         assert!(fleet_map(&c, &folded, 0).is_none(), "two rows fit; there is no bar");
         assert_eq!(row_news(&folded[1]), FleetNews::Ask, "a fold hid the question");
@@ -10601,7 +11072,7 @@ mod tests {
         let open = shape(&booth_rows(&spaces, &ms, &folds, &Arrange::default()));
 
         // One project. Its agents go; every other row stays where it was.
-        folds.toggle_space("local", SessionId(1));
+        folds.toggle_space("local", "/butai");
         let one = shape(&booth_rows(&spaces, &ms, &folds, &Arrange::default()));
         assert_eq!(
             one,
@@ -10631,7 +11102,7 @@ mod tests {
 
         // And unfolding is exactly the inverse.
         folds.toggle_machine("local");
-        folds.toggle_space("local", SessionId(1));
+        folds.toggle_space("local", "/butai");
         assert_eq!(
             shape(&booth_rows(&spaces, &ms, &folds, &Arrange::default())),
             open,
@@ -10687,7 +11158,7 @@ mod tests {
         // From half-folded it folds the rest, rather than opening the one shut
         // project — more of the fleet ends up visible either way, and this is
         // the direction that gets you the index in one press.
-        folds.toggle_space("local", SessionId(1));
+        folds.toggle_space("local", "/butai");
         folds.toggle_all_spaces(&keys);
         assert_eq!(shape(&booth_rows(&spaces, &ms, &folds, &Arrange::default())), index);
     }
@@ -10710,7 +11181,7 @@ mod tests {
             fleet_spines(&rows),
             ["", "├─", "│ ├─", "│ └─", "├─", "│ └─", "└─", "", "└─", "  └─"]
         );
-        folds.toggle_space("local", SessionId(1));
+        folds.toggle_space("local", "/butai");
         let rows = booth_rows(&spaces, &machines, &folds, &Arrange::default());
         assert_eq!(fleet_spines(&rows), ["", "├─", "├─", "│ └─", "└─", "", "└─", "  └─"]);
         folds.toggle_machine("local");
@@ -12054,6 +12525,7 @@ mod tests {
 
     fn ws_summary(name: &str) -> WorkspaceSummary {
         WorkspaceSummary {
+            checkout: None,
             id: SessionId(1),
             name: name.into(),
             cwd: "/tmp".into(),
@@ -12102,6 +12574,7 @@ mod tests {
 
     fn agent(pane: u64, title: &str, state: AgentState) -> AgentDto {
         AgentDto {
+            moved_from: None,
             pane: PaneId(pane),
             title: title.into(),
             state,
@@ -13631,6 +14104,7 @@ mod tests {
         // button that would land on one is not drawn at all.
         let sys = SysDto::default();
         let summary = WorkspaceSummary {
+            checkout: None,
             id: SessionId(1),
             name: "a-project-with-a-long-name".into(),
             cwd: "/tmp".into(),
@@ -14953,6 +15427,7 @@ index 1111111..2222222 100644
     fn a_tab_that_wants_you_is_marked() {
         let mut b = buf(100, 24);
         let tabs = [WorkspaceSummary {
+            checkout: None,
             id: SessionId(1),
             name: "webapp".into(),
             cwd: "/tmp".into(),

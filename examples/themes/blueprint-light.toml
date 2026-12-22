@@ -36,6 +36,9 @@ info      = "#0e7490"  # finished agent, directories, the NET gauge's ↓
 ok        = "#4a7c2a"  # ok, staged, additions
 attention = "#9c6407"  # working, modified, badges
 danger    = "#b3261e"  # WAIT, FAIL(n), untracked, deletions
+project   = "#00806b"
+project_band = "#d9e9e8"
+worktree  = "#7c3aed"
 
 # Footer
 status_bg = "#dfe5ee"

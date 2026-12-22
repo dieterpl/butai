@@ -11,7 +11,7 @@
 //! `git worktree list --porcelain`, and the writes are argv built by
 //! [`crate::git_op::argv`], so both halves are unit-tested as text.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One checkout of the repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +67,14 @@ pub fn parse_list(text: &str) -> Vec<Worktree> {
         }
     }
     out
+}
+
+/// Whether the linked worktree at `path` is locked: a `locked` file in its own
+/// git directory, which its `.git` file names.
+pub fn is_locked(path: &Path) -> bool {
+    let Ok(link) = std::fs::read_to_string(path.join(".git")) else { return false };
+    let Some(dir) = link.trim().strip_prefix("gitdir: ") else { return false };
+    path.join(dir).join("locked").exists()
 }
 
 /// Validate a worktree path before it becomes an argument.

@@ -584,6 +584,9 @@ struct PersistedAgent {
     /// forks reads the way it always did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     forked: bool,
+    /// See [`AgentMeta::home`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<PathBuf>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -651,12 +654,15 @@ fn assigns_session(agent: &crate::config::AgentDef) -> bool {
 /// where the conversation it copies belongs.
 /// Where a new agent pane sits in the agent tree, decided before it starts so
 /// its environment can name the parent (`$BUTAI_PARENT`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Lineage {
     /// The agent it belongs under — see [`AgentMeta::parent`].
     parent: Option<PaneId>,
     /// A fork of `parent` rather than its helper — see [`AgentMeta::forked`].
     forked: bool,
+    /// Start in this folder rather than the workspace's — see
+    /// [`AgentMeta::home`].
+    home: Option<PathBuf>,
 }
 
 /// What an explicit kill of one pane does to the agent tree: the panes to
@@ -1667,6 +1673,14 @@ impl ServerCore {
             // started by hand since, minus anything closed. Replaying the file
             // on top would duplicate the first group and lose the other two.
             Some(saved) => self.rebuild_workspace_panes(sid, &cwd, saved),
+            // A second checkout of an open project is somewhere to put one
+            // piece of work, not another copy of everything the project runs:
+            // it opens with its shell, and whoever opened it starts the rest.
+            None if self.joins_open_project(&cwd) => {
+                if let (Some(ws), Some(pane)) = (self.workspaces.get_mut(&sid), shell_pane) {
+                    ws.stage = Some(pane);
+                }
+            }
             None => {
                 // Managed processes + autostarted agents from the workspace file.
                 for def in &ws_file.processes {
@@ -1743,6 +1757,7 @@ impl ServerCore {
             let lineage = Lineage {
                 parent: a.parent.as_deref().and_then(|d| restored.get(d)).copied(),
                 forked: a.forked,
+                home: a.home.clone(),
             };
             match self.spawn_agent_restoring(
                 sid,
@@ -1783,6 +1798,9 @@ impl ServerCore {
     }
 
     fn kill_workspace(&mut self, sid: SessionId) {
+        if !self.shutdown {
+            self.send_visitors_home(sid);
+        }
         let Some(ws) = self.workspaces.remove(&sid) else { return };
         self.order.retain(|s| *s != sid);
         self.persist_session();
@@ -1938,7 +1956,7 @@ impl ServerCore {
         };
         let Some((name, role, labels, origin, lineage)) =
             self.workspaces.get(&sid).and_then(|w| w.agent_meta.get(&pane)).map(|m| {
-                let lineage = Lineage { parent: m.parent, forked: m.forked };
+                let lineage = Lineage { parent: m.parent, forked: m.forked, home: m.home.clone() };
                 (m.name.clone(), m.role.clone(), m.labels.clone(), m.origin.clone(), lineage)
             })
         else {
@@ -2226,6 +2244,7 @@ impl ServerCore {
                                     .and_then(|p| w.agents.iter().position(|a| *a == p))
                                     .map(agent_dump),
                                 forked: meta.forked,
+                                home: meta.home.clone(),
                             })
                         })
                         .collect();
@@ -3235,7 +3254,7 @@ impl ServerCore {
                 let parent = parent.filter(|p| {
                     self.workspaces.get(&ws).is_some_and(|w| w.agent_meta.contains_key(p))
                 });
-                let lineage = Lineage { parent, forked: false };
+                let lineage = Lineage { parent, forked: false, home: None };
                 match self.spawn_agent_restoring(ws, &name, None, None, false, background, lineage)
                 {
                     Ok(pane) => {
@@ -3397,6 +3416,7 @@ impl ServerCore {
                 self.dirty = true;
                 ApiReply::Ok
             }
+            ApiRequest::MoveAgent { ws, pane, to } => self.move_agent(ws, pane, to),
             ApiRequest::StageFile { ws, path } => self.api_git(ws, |g| g.stage_path(&path)),
             ApiRequest::UnstageFile { ws, path } => self.api_git(ws, |g| g.unstage_path(&path)),
             ApiRequest::DiscardFile { ws, path } => self.api_git(ws, |g| g.discard_path(&path)),
@@ -3688,6 +3708,8 @@ impl ServerCore {
     }
 
     fn build_ws_summaries(&self) -> Vec<WorkspaceSummary> {
+        let open: Vec<&Path> =
+            self.workspaces.values().filter_map(|w| self.git_pane(w)?.checkout_path()).collect();
         self.order
             .iter()
             .filter_map(|sid| self.workspaces.get(sid))
@@ -3708,8 +3730,110 @@ impl ServerCore {
                 repo_state: self.git_pane(w).map(|g| g.state()).unwrap_or_default(),
                 attached_clients: self.attached_count(w.id),
                 autostart: w.autostart.clone(),
+                checkout: self.git_pane(w).and_then(|g| g.place()).map(|c| {
+                    let mut c = c.clone();
+                    c.closed.retain(|o| !open.iter().any(|p| **p == *Path::new(&o.path)));
+                    c
+                }),
             })
             .collect()
+    }
+
+    /// The git directory a workspace's checkout shares with its worktrees.
+    fn checkout_key(&self, sid: SessionId) -> Option<&str> {
+        let w = self.workspaces.get(&sid)?;
+        self.git_pane(w).and_then(|g| g.place()).map(|c| c.key.as_str())
+    }
+
+    /// Whether `cwd` is a linked worktree of a project that is already open.
+    fn joins_open_project(&self, cwd: &Path) -> bool {
+        let Ok(repo) = git2::Repository::open(cwd) else { return false };
+        if !repo.is_worktree() {
+            return false;
+        }
+        let Some(key) = crate::pane::git::common_dir(&repo) else { return false };
+        self.order.iter().any(|s| self.checkout_key(*s).is_some_and(|k| Path::new(k) == key))
+    }
+
+    /// List `pane`, and the helpers under it, in another worktree of the same
+    /// project. Nothing is restarted: the processes, the conversation and the
+    /// panes are the ones they were.
+    fn move_agent(&mut self, from: SessionId, pane: PaneId, to: SessionId) -> ApiReply {
+        for ws in [from, to] {
+            if !self.workspaces.contains_key(&ws) {
+                return ApiReply::NotFound(format!("no workspace {ws}"));
+            }
+        }
+        if !self.workspaces[&from].agents.contains(&pane) {
+            return ApiReply::NotFound(format!("no agent {pane} in workspace {from}"));
+        }
+        if from == to {
+            return ApiReply::Ok;
+        }
+        if self.checkout_key(from).is_none() || self.checkout_key(from) != self.checkout_key(to) {
+            return ApiReply::BadRequest(
+                "an agent only moves between worktrees of one project".into(),
+            );
+        }
+        let ws = &self.workspaces[&from];
+        let mut moving = vec![pane];
+        let mut i = 0;
+        while i < moving.len() {
+            let under = moving[i];
+            for (p, m) in ws.agents.iter().filter_map(|p| ws.agent_meta.get(p).map(|m| (*p, m))) {
+                if m.parent == Some(under) && !moving.contains(&p) {
+                    moving.push(p);
+                }
+            }
+            i += 1;
+        }
+        self.relist_agents(from, to, &moving);
+        self.persist_session();
+        self.dirty = true;
+        ApiReply::Ok
+    }
+
+    /// Move the rows of `panes`, in the order they had, to the end of `to`.
+    fn relist_agents(&mut self, from: SessionId, to: SessionId, panes: &[PaneId]) {
+        let Some(src) = self.workspaces.get_mut(&from) else { return };
+        let src_cwd = src.cwd.clone();
+        let order: Vec<PaneId> = src.agents.iter().copied().filter(|p| panes.contains(p)).collect();
+        let mut rows = Vec::new();
+        for p in order {
+            if let Some(meta) = src.agent_meta.remove(&p) {
+                rows.push((p, meta));
+            }
+        }
+        src.agents.retain(|p| !rows.iter().any(|(r, _)| r == p));
+        if src.stage.is_some_and(|s| rows.iter().any(|(r, _)| *r == s)) {
+            src.stage = src.agents.first().or(src.processes.first()).copied();
+        }
+        let Some(dst) = self.workspaces.get_mut(&to) else { return };
+        for (p, mut meta) in rows {
+            let home = meta.home.take().unwrap_or_else(|| src_cwd.clone());
+            meta.home = (home != dst.cwd).then_some(home);
+            dst.agents.push(p);
+            dst.agent_meta.insert(p, meta);
+        }
+    }
+
+    /// Agents listed in `sid` that were started in another worktree go back to
+    /// it, if it is still open: closing a worktree ends what was started there,
+    /// not what was visiting.
+    fn send_visitors_home(&mut self, sid: SessionId) {
+        let Some(ws) = self.workspaces.get(&sid) else { return };
+        let visits: Vec<(PaneId, SessionId)> = ws
+            .agents
+            .iter()
+            .filter_map(|p| {
+                let home = ws.agent_meta.get(p)?.home.as_ref()?;
+                let to = self.workspaces.values().find(|w| w.id != sid && w.cwd == *home)?;
+                Some((*p, to.id))
+            })
+            .collect();
+        for (pane, to) in visits {
+            self.relist_agents(sid, to, &[pane]);
+        }
     }
 
     fn build_ws_detail(&mut self, sid: SessionId) -> Option<WorkspaceDetail> {
@@ -3764,7 +3888,19 @@ impl ServerCore {
             // parent the row actually names.
             forked: meta
                 .is_some_and(|m| m.forked && m.parent.is_some_and(|p| self.agent_dto_exists(p))),
+            moved_from: meta.and_then(|m| m.home.as_deref()).map(|h| self.worktree_label(h)),
         })
+    }
+
+    /// What to call the checkout at `path`: its branch while it is open, its
+    /// folder otherwise.
+    fn worktree_label(&self, path: &Path) -> String {
+        self.workspaces
+            .values()
+            .filter(|w| w.cwd == path)
+            .find_map(|w| self.git_pane(w).and_then(|g| g.place())?.branch.clone())
+            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default()
     }
 
     /// Set an agent's role and labels in place. Returns whether the pane is a
@@ -4253,8 +4389,10 @@ impl ServerCore {
                     head: w.head,
                     is_main: w.is_main,
                     detached: w.detached,
-                    locked: w.locked,
-                    prunable: w.prunable,
+                    // Older gits print neither (`locked` came in 2.31 and
+                    // `prunable` in 2.36), so both are read off the disk too.
+                    locked: w.locked || crate::git_worktree::is_locked(&w.path),
+                    prunable: w.prunable || !w.path.exists(),
                     workspace,
                 }
             })
@@ -4963,12 +5101,15 @@ impl ServerCore {
         };
         let (name, parent_session, spoke) =
             (meta.name.clone(), meta.session_id.clone(), meta.spoke);
+        // The copy reads its parent's transcript, which is filed under the
+        // folder the parent was started in.
+        let home = meta.home.clone();
         let Some(agent) = self.config.agent(&name).cloned() else {
             return Err(bad(format!("no agent named {name:?} in config")));
         };
         let (session_id, args) = fork_launch(&agent, parent_session.as_deref(), spoke)
             .map_err(|why| bad(format!("cannot fork pane {source}: {why}")))?;
-        let lineage = Lineage { parent: Some(source), forked: true };
+        let lineage = Lineage { parent: Some(source), forked: true, home };
         let pane = self
             .start_agent_pane(ws_id, &agent, args, session_id, true, None, background, lineage)
             .map_err(|e| bad(format!("{e:#}")))?;
@@ -4997,6 +5138,8 @@ impl ServerCore {
             .get(&ws_id)
             .map(|w| w.cwd.clone())
             .ok_or_else(|| anyhow::anyhow!("workspace gone"))?;
+        // A home that has since been deleted is no place to start anything.
+        let cwd = lineage.home.clone().filter(|h| h.is_dir()).unwrap_or(cwd);
         let (rows, cols) = self.stage_size(ws_id);
         // `$BUTAI_PARENT` names the agent that started this one, beside the
         // `$BUTAI_PANE` every pane gets. It goes first so an `[[agents]] env`
@@ -5036,6 +5179,7 @@ impl ServerCore {
                     origin: None,
                     parent: lineage.parent,
                     forked: lineage.forked,
+                    home: lineage.home,
                 },
             );
             if !background {
@@ -5819,6 +5963,7 @@ mod tests {
             origin: Some("tui".into()),
             parent: Some("agent-0.bin".into()),
             forked: true,
+            home: Some(PathBuf::from("/code/proj")),
         };
         let back: PersistedAgent =
             serde_json::from_str(&serde_json::to_string(&tagged).unwrap()).unwrap();

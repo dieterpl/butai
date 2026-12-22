@@ -36,6 +36,9 @@ info      = "#89dceb"  # sky
 ok        = "#a6e3a1"  # green
 attention = "#f9e2af"  # yellow
 danger    = "#f38ba8"  # red
+project   = "#94e2d5"
+project_band = "#25303c"
+worktree  = "#cba6f7"
 
 # Footer
 status_bg = "#181825"  # mantle

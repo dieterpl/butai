@@ -498,6 +498,26 @@ async fn worktrees_are_listed_added_and_removed() {
     let added = list.iter().find(|w| w["branch"] == "feat/x").expect("not listed");
     assert_eq!(added["workspace"], 2, "the second workspace was not matched: {body}");
 
+    // Locked is said even by a git too old to list it.
+    let lock = |verb: &str| {
+        let mut git = std::process::Command::new("git");
+        assert!(git
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["worktree", verb])
+            .arg(&wt)
+            .status()
+            .unwrap()
+            .success());
+    };
+    lock("lock");
+    let (_, body) = http(&socket, "GET", "/v1/workspaces/1/git/worktrees", None).await;
+    let list: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    let locked: Vec<_> = list.iter().filter(|w| w["locked"] == true).collect();
+    assert_eq!(locked.len(), 1, "body: {body}");
+    assert_eq!(locked[0]["branch"], "feat/x", "body: {body}");
+    lock("unlock");
+
     // A hostile path never reaches git.
     let bad = serde_json::json!({ "path": "--git-dir=/etc", "branch": "x" }).to_string();
     let (status, _) = http(&socket, "POST", "/v1/workspaces/1/git/worktree", Some(&bad)).await;
@@ -518,6 +538,77 @@ async fn worktrees_are_listed_added_and_removed() {
         !b.contains("feat/x")
     })
     .await;
+}
+
+/// Two worktrees of one repository say they are one project, an agent can be
+/// listed under the other one without being restarted, and closing that one
+/// sends it back rather than ending it.
+#[tokio::test]
+async fn an_agent_moves_between_worktrees_and_comes_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = start_daemon_with_shell_agent(&tmp).await;
+    let repo_dir = dirty_repo(&tmp, "repo");
+    open_repo_workspace(&socket, &repo_dir, "a.txt").await;
+    let wt = tmp.path().join("repo-feature");
+    let git = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["worktree", "add", "-q", "-b", "feat/x"])
+        .arg(&wt)
+        .status()
+        .unwrap();
+    assert!(git.success());
+
+    // Known about before it is open.
+    let body =
+        poll_until(&socket, "/v1/workspaces", "the closed worktree", |b| b.contains("feat/x"))
+            .await;
+    let list: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    let main = &list[0]["checkout"];
+    assert_eq!(main["is_main"], true, "body: {body}");
+    assert_eq!(main["project"], "repo", "body: {body}");
+    assert_eq!(main["closed"][0]["branch"], "feat/x", "body: {body}");
+
+    let open = format!(r#"{{"path":"{}"}}"#, wt.display());
+    let (status, body) = http(&socket, "POST", "/v1/workspaces", Some(&open)).await;
+    assert_eq!(status, 201, "body: {body}");
+    let body = poll_until(&socket, "/v1/workspaces", "both checkouts", |b| {
+        let list: Vec<serde_json::Value> = serde_json::from_str(b).unwrap();
+        list.len() == 2
+            && list.iter().all(|w| !w["checkout"].is_null())
+            && list[0]["checkout"]["closed"].as_array().unwrap().is_empty()
+    })
+    .await;
+    let list: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(list[0]["checkout"]["key"], list[1]["checkout"]["key"], "body: {body}");
+    assert_eq!(list[1]["checkout"]["branch"], "feat/x", "body: {body}");
+    assert_eq!(list[1]["checkout"]["is_main"], false, "body: {body}");
+
+    let (status, body) =
+        http(&socket, "POST", "/v1/workspaces/1/agents", Some(r#"{"type":"sh"}"#)).await;
+    assert_eq!(status, 200, "body: {body}");
+    let pane = first_agent_pane(&socket).await;
+    let route = format!("/v1/workspaces/1/agents/{pane}/move");
+    let (status, _) = http(&socket, "POST", &route, Some(r#"{"to":99}"#)).await;
+    assert_eq!(status, 404);
+    let (status, body) = http(&socket, "POST", &route, Some(r#"{"to":2}"#)).await;
+    assert_eq!(status, 200, "body: {body}");
+
+    let agents = |b: &str| serde_json::from_str::<Vec<serde_json::Value>>(b).unwrap();
+    let (_, body) = http(&socket, "GET", "/v1/workspaces/1/agents", None).await;
+    assert!(agents(&body).is_empty(), "still listed where it was: {body}");
+    let (_, body) = http(&socket, "GET", "/v1/workspaces/2/agents", None).await;
+    let moved = agents(&body);
+    assert_eq!(moved[0]["pane"], pane, "a move keeps the pane: {body}");
+    assert!(moved[0]["moved_from"].is_string(), "body: {body}");
+    assert_eq!(moved[0]["exited"], serde_json::Value::Null, "body: {body}");
+
+    let (status, _) = http(&socket, "DELETE", "/v1/workspaces/2", None).await;
+    assert_eq!(status, 200);
+    let (_, body) = http(&socket, "GET", "/v1/workspaces/1/agents", None).await;
+    let home = agents(&body);
+    assert_eq!(home[0]["pane"], pane, "body: {body}");
+    assert_eq!(home[0]["moved_from"], serde_json::Value::Null, "body: {body}");
 }
 
 /// A workspace opened *below* the repo root still diffs the right file.

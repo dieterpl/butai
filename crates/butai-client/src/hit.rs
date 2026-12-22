@@ -343,17 +343,15 @@ pub fn on_fleet(
             }
             Some(FleetHit::Row(row))
         }
-        chrome::BoothRow::Space { space, folded, .. } => {
+        tree @ (chrome::BoothRow::Space { .. }
+        | chrome::BoothRow::Project { .. }
+        | chrome::BoothRow::Closed { .. }) => {
             // Through the drawing's own question, not a second spelling of it:
             // `[x]` is reserved on the cursor's row and nowhere else, and the
             // four cells it costs move every control left of it. See
             // [`chrome::fleet_cursor_row`] for the drift that cost.
-            let l = chrome::space_layout(
-                c.fleet_rows,
-                space,
-                *folded,
-                chrome::fleet_cursor_row(view, row),
-            );
+            let cursor = chrome::fleet_cursor_row(view, row);
+            let l = chrome::tree_row(c.fleet_rows, tree, cursor)?.layout;
             if let Some((start, end)) = l.close {
                 if x >= start && x < end {
                     return Some(FleetHit::Close(row));
@@ -386,7 +384,7 @@ pub fn on_fleet(
             // outcomes depending on where in a word it lands.
             // Folding is a small, explicit disclosure control. The rest of
             // the row selects/previews; `↗` above is what travels.
-            if x == l.mark_x {
+            if x == l.mark_x && !matches!(tree, chrome::BoothRow::Closed { .. }) {
                 Some(FleetHit::Fold(row))
             } else {
                 Some(FleetHit::Row(row))
@@ -482,6 +480,8 @@ impl FleetHit {
 pub(crate) enum FleetClickKey {
     Machine(usize),
     Space(usize, butai_protocol::SessionId),
+    /// By the workspace its row acts on.
+    Project(usize, butai_protocol::SessionId),
 }
 
 impl FleetClickKey {
@@ -489,7 +489,8 @@ impl FleetClickKey {
         match row? {
             chrome::BoothRow::Machine { daemon, .. } => Some(Self::Machine(*daemon)),
             chrome::BoothRow::Space { space, .. } => Some(Self::Space(space.daemon, space.id)),
-            chrome::BoothRow::Agent { .. } => None,
+            chrome::BoothRow::Project { space, .. } => Some(Self::Project(space.daemon, space.id)),
+            chrome::BoothRow::Agent { .. } | chrome::BoothRow::Closed { .. } => None,
         }
     }
 }
@@ -754,6 +755,7 @@ mod tests {
 
     fn summary(name: &str) -> WorkspaceSummary {
         WorkspaceSummary {
+            checkout: None,
             id: SessionId(1),
             name: name.into(),
             cwd: "/tmp".into(),
@@ -893,6 +895,7 @@ mod tests {
         use butai_protocol::api::{AgentDto, AgentState};
 
         let agent = |title: &str, pane: u64| AgentDto {
+            moved_from: None,
             pane: butai_protocol::PaneId(pane),
             title: title.into(),
             state: AgentState::Idle,
@@ -1014,6 +1017,7 @@ mod tests {
         use butai_protocol::api::{AgentDto, AgentState};
 
         let agent = |title: &str, pane: u64| AgentDto {
+            moved_from: None,
             pane: butai_protocol::PaneId(pane),
             title: title.into(),
             state: AgentState::Idle,
@@ -1150,12 +1154,15 @@ mod tests {
         for (name, id, n) in names {
             spaces.push(chrome::SpaceRow {
                 name,
+                cwd: name,
                 id: butai_protocol::SessionId(*id),
                 daemon: 0,
                 agents: &fleet[first..first + n],
                 first,
                 preferred: Some("claude"),
                 tab: spaces.len(),
+                checkout: None,
+                changes: 0,
             });
             first += n;
         }
@@ -1173,6 +1180,7 @@ mod tests {
         use butai_protocol::api::{AgentDto, AgentState};
 
         let agent = |pane: u64, state: AgentState| AgentDto {
+            moved_from: None,
             pane: butai_protocol::PaneId(pane),
             title: format!("agent-{pane}"),
             state,
@@ -1658,6 +1666,7 @@ mod tests {
             cwd: "/tmp/proj".into(),
             agents: (0..agents)
                 .map(|i| AgentDto {
+                    moved_from: None,
                     pane: PaneId(i as u64),
                     title: format!("agent-{i}"),
                     state: AgentState::Idle,

@@ -1046,7 +1046,8 @@ mod tests {
         assert!(b.keys.contains_key(&(Cap::Char('k'), false)), "`j k` is two keys");
         assert!(b.keys.contains_key(&(Cap::Char('z'), true)), "Z");
         assert!(b.keys.contains_key(&(Cap::PgDn, false)));
-        assert!(!b.keys.contains_key(&(Cap::Char('w'), false)), "alt-w is not plain w");
+        assert!(b.keys.contains_key(&(Cap::Char('w'), false)), "the worktree window");
+        assert!(!b.keys.contains_key(&(Cap::Char('0'), false)), "alt-0 is not plain 0");
         assert_eq!(b.keys[&(Cap::Char('x'), false)].cat, Cat::Danger);
     }
 

@@ -392,6 +392,11 @@ pub async fn run(
     let mut dial_specs: HashMap<String, DialSpec> = HashMap::new();
     // Machines whose link has dropped, and when to try them again.
     let mut downed: HashMap<String, Downed> = HashMap::new();
+    // Worktrees being created, opened or removed off the loop.
+    let (tree_tx, mut tree_rx) = unbounded_channel::<Result<TreeReady>>();
+    // One that opened with no agent to follow: the row to put the cursor on
+    // once the fleet has it, and when to stop waiting.
+    let mut tree_wanted: Option<(usize, SessionId, Instant)> = None;
     let (adopt_tx, mut adopt_rx) = unbounded_channel::<(String, Result<crate::ssh::Forward>)>();
     // What ssh asks while a person is waiting on a dial, and the windows that
     // ask it. `None` where the platform cannot forward prompts, which leaves
@@ -507,6 +512,8 @@ pub async fn run(
     view.roles = config.roles.clone();
     // How the fleet, and the tab bar after it, was last ordered.
     view.arrange.order = chrome::FleetOrder::from_label(&config.booth.order).unwrap_or_default();
+    // And what was folded in it.
+    view.folds = chrome::Folds::from_config(&config.booth);
     // Whether an announcement is allowed to bring a machine in on its own. The
     // daemon owned this until it stopped dialling; the decision is this side's
     // now, so the setting has to be read here or it stops meaning anything.
@@ -736,8 +743,21 @@ pub async fn run(
     let reason = loop {
         // First, so everything below — the new-agent follow, the tab bar, the
         // paint — reads the cursor on the chat it was on, not on its old row.
+        let was = view.booth_sel;
         if hold_booth_cursor(&daemons, &hosts, &mut view, &mut booth_anchor) {
             dirty = true;
+            // The fleet moved the row, not the person: still waiting from it.
+            if let Some(f) = following.as_mut().filter(|f| f.from == was) {
+                f.from = view.booth_sel;
+            }
+        }
+        if let Some((daemon, ws, until)) = tree_wanted {
+            if Instant::now() > until || view.page != Page::Booth {
+                tree_wanted = None;
+            } else if show_fleet_space(&daemons, &hosts, &mut view, daemon, ws) {
+                tree_wanted = None;
+                dirty = true;
+            }
         }
         let now_showing = active_ws_key(&daemons, &hosts, &view);
         // Before anything is drawn, so the frame that first shows the new
@@ -1204,6 +1224,38 @@ pub async fn run(
                     req.kind,
                     retry,
                 ));
+                dirty = true;
+            }
+            Some(done) = tree_rx.recv() => {
+                match done {
+                    Ok(ready) => {
+                        view.flash = Some(ready.said);
+                        // It took as long as it took. Somebody who has gone on
+                        // to type into another agent keeps their keyboard.
+                        let waiting =
+                            view.page == Page::Booth && view.focus == Focus::AllAgents;
+                        if let Some(name) = ready.agent {
+                            // The spawn is the loop's, so the cursor follows it
+                            // by the route every other new agent takes.
+                            match spawn_agent_in(&daemons, ready.daemon, ready.ws, &name).await {
+                                Ok(pane) if waiting => {
+                                    view.staged = Some(pane);
+                                    following =
+                                        Some(NewAgentFollow::new(&view, ready.daemon, pane));
+                                }
+                                Ok(_) => {}
+                                Err(e) => view.flash = Some(format!("{e:#}")),
+                            }
+                        } else if ready.go && waiting {
+                            tree_wanted = Some((
+                                ready.daemon,
+                                ready.ws,
+                                Instant::now() + NEW_AGENT_GRACE,
+                            ));
+                        }
+                    }
+                    Err(e) => view.flash = Some(format!("worktree: {e:#}")),
+                }
                 dirty = true;
             }
             Some((target, dialled)) = adopt_rx.recv() => {
@@ -1902,6 +1954,18 @@ pub async fn run(
                         }
                         dirty = true;
                     }
+                    Flow::OpenFleetRow
+                        if matches!(
+                            booth_cursor(&daemons, &hosts, &view),
+                            BoothCursor::Closed { .. }
+                        ) =>
+                    {
+                        match worktree_window(&daemons, &hosts, &view).await {
+                            Ok(w) => view.overlay = Some(w),
+                            Err(e) => view.flash = Some(format!("{e:#}")),
+                        }
+                        dirty = true;
+                    }
                     Flow::OpenFleetRow => {
                         if !open_fleet_row(&daemons, &hosts, &mut view) {
                             view.flash = Some("that row has gone".into());
@@ -1918,7 +1982,18 @@ pub async fn run(
                     // other way. `NewAgentFollow` is why that is two steps.
                     Flow::NewFleetAgent { pick } => {
                         match booth_cursor(&daemons, &hosts, &view) {
-                            BoothCursor::Space { daemon, id, preferred, name, .. } => {
+                            BoothCursor::Closed { .. } => {
+                                view.overlay =
+                                    match worktree_window(&daemons, &hosts, &view).await {
+                                        Ok(w) => Some(w),
+                                        Err(e) => {
+                                            view.flash = Some(format!("{e:#}"));
+                                            None
+                                        }
+                                    };
+                            }
+                            BoothCursor::Space { daemon, id, preferred, name, .. }
+                            | BoothCursor::Project { daemon, id, preferred, name, .. } => {
                                 match preferred.filter(|_| !pick) {
                                     Some(name) => {
                                         match spawn_agent_in(&daemons, daemon, id, &name).await {
@@ -1968,8 +2043,18 @@ pub async fn run(
                     Flow::FoldFleetRow => {
                         match booth_cursor(&daemons, &hosts, &view) {
                             BoothCursor::Machine { label, .. } => view.folds.toggle_machine(&label),
-                            BoothCursor::Space { machine, id, .. } => {
-                                view.folds.toggle_space(&machine, id)
+                            BoothCursor::Space { machine, id, daemon, .. } => {
+                                if let Some(cwd) = cwd_of(&daemons, daemon, id) {
+                                    view.folds.toggle_space(&machine, cwd)
+                                }
+                            }
+                            BoothCursor::Project { machine, key, .. } => {
+                                view.folds.toggle_project(&machine, &key)
+                            }
+                            // Folding what it is in, from inside it: the
+                            // cursor goes up to the row that swallowed it.
+                            BoothCursor::Closed { machine, key } => {
+                                fold_cursors_project(&daemons, &hosts, &mut view, &machine, &key)
                             }
                             // On an agent, fold the project it is in and take
                             // the cursor up to that row — the vim-tree move, and
@@ -1984,10 +2069,36 @@ pub async fn run(
                         dirty = true;
                     }
                     Flow::AskCloseFleetSpace => {
-                        if let BoothCursor::Space { daemon, id, name, .. } =
-                            booth_cursor(&daemons, &hosts, &view)
-                        {
-                            view.overlay = Some(close_workspace_confirm(daemon, id, &name));
+                        let at = booth_cursor(&daemons, &hosts, &view);
+                        ask_close_fleet(&mut view, at);
+                        dirty = true;
+                    }
+                    Flow::FleetWorktrees => {
+                        match worktree_window(&daemons, &hosts, &view).await {
+                            Ok(w) => view.overlay = Some(w),
+                            Err(e) => view.flash = Some(format!("{e:#}")),
+                        }
+                        dirty = true;
+                    }
+                    // Off the loop: checking out a large repository takes as
+                    // long as it takes, and the panes keep streaming meanwhile.
+                    Flow::OpenWorktree(plan) => {
+                        if let Some(api) = daemons.get(plan.daemon).map(|d| d.api.clone()) {
+                            view.flash = Some(match plan.create {
+                                Some(_) => format!("creating {}…", plan.branch),
+                                None => format!("opening {}…", plan.branch),
+                            });
+                            let tx = tree_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = tx.send(open_worktree(&api, plan).await);
+                            });
+                        }
+                        dirty = true;
+                    }
+                    Flow::MoveFleetAgent => {
+                        match move_agent_menu(&daemons, &hosts, &view) {
+                            Ok(menu) => view.overlay = Some(menu),
+                            Err(why) => view.flash = Some(why),
                         }
                         dirty = true;
                     }
@@ -2187,17 +2298,9 @@ pub async fn run(
                         // — so it asks, in the same box and the same words.
                         let space = (view.page == Page::Booth)
                             .then(|| booth_cursor(&daemons, &hosts, &view))
-                            .and_then(|c| match c {
-                                BoothCursor::Space { daemon, id, name, .. } => {
-                                    Some((daemon, id, name))
-                                }
-                                _ => None,
-                            });
+                            .filter(|c| !matches!(c, BoothCursor::Agent { .. }));
                         match space {
-                            Some((daemon, id, name)) => {
-                                view.overlay =
-                                    Some(close_workspace_confirm(daemon, id, &name));
-                            }
+                            Some(at) => ask_close_fleet(&mut view, at),
                             None => match selected_route(&daemons, &hosts, &view) {
                                 Some(at) => {
                                     if let Err(e) = kill_pane(&daemons, at).await {
@@ -2810,6 +2913,33 @@ pub async fn run(
                                             }
                                         }
                                     }
+                                } else if let ListKind::CloseWorktree {
+                                    daemon,
+                                    workspace,
+                                    base,
+                                    path,
+                                    branch,
+                                } = &list.kind
+                                {
+                                    let (daemon, ws, base) = (*daemon, *workspace, *base);
+                                    let Some(d) = daemons.get(daemon) else { continue };
+                                    let api = d.api.clone();
+                                    if list.sel == 0 {
+                                        let route = format!("/v1/workspaces/{ws}");
+                                        match api.delete(&route).await {
+                                            Ok(_) => view.flash = Some("closed".into()),
+                                            Err(e) => view.flash = Some(format!("close: {e:#}")),
+                                        }
+                                    } else {
+                                        view.flash = Some("removing…".into());
+                                        let (path, branch) = (path.clone(), branch.clone());
+                                        let tx = tree_tx.clone();
+                                        tokio::spawn(async move {
+                                            let done =
+                                                remove_worktree(&api, daemon, ws, base, &path, branch);
+                                            let _ = tx.send(done.await);
+                                        });
+                                    }
                                 } else if let ListKind::Menu(target) = list.kind {
                                     // By row index rather than by label: the
                                     // table in `MenuTarget::rows` is the one
@@ -3083,20 +3213,25 @@ pub async fn run(
     Ok(reason)
 }
 
-/// The layout `[ui]` holds beyond the rails, as it was last written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The layout the config file holds beyond the rails, as it was last written.
+#[derive(Debug, Clone)]
 struct SavedLayout {
     widths: chrome::PageWidths,
     zen: bool,
+    folds: chrome::Folds,
 }
 
 impl SavedLayout {
     fn of(view: &View) -> Self {
-        SavedLayout { widths: chrome::PageWidths::of(view), zen: view.zen }
+        SavedLayout {
+            widths: chrome::PageWidths::of(view),
+            zen: view.zen,
+            folds: view.folds.clone(),
+        }
     }
 }
 
-/// Write whatever of the page widths and zen has changed since `saved`, and
+/// Write whatever of the page widths, zen and BOOTH's folds has changed since `saved`, and
 /// say whether a failure was put on the footer.
 ///
 /// **On release, not per frame.** A border mid-drag changes the view on every
@@ -3124,6 +3259,11 @@ fn remember_layout(view: &mut View, saved: &mut SavedLayout, path: &std::path::P
     if now.zen != saved.zen {
         if let Err(e) = crate::config::Config::save_zen_at(path, now.zen) {
             failed = Some(format!("zen not saved: {e}"));
+        }
+    }
+    if now.folds.remembered() != saved.folds.remembered() {
+        if let Err(e) = crate::config::Config::save_folds_at(path, &now.folds) {
+            failed = Some(format!("folds not saved: {e}"));
         }
     }
     *saved = now;
@@ -3658,6 +3798,14 @@ async fn act_on_choice(
             }
             return spawn_agent_in(daemons, *daemon, *workspace, choice).await.map(Some);
         }
+        ListKind::MoveAgent { daemon, workspace, pane } => {
+            let to: u64 = choice.parse()?;
+            let route = format!("/v1/workspaces/{workspace}/agents/{pane}/move");
+            let d = daemons.get(*daemon).ok_or_else(|| anyhow::anyhow!("that machine has gone"))?;
+            d.api.post(&route, &serde_json::json!({ "to": to })).await?;
+        }
+        // Handled by the loop: removing one is git's work and runs off it.
+        ListKind::CloseWorktree { .. } => {}
         ListKind::Branch => {
             let body = serde_json::json!({ "branch": choice });
             daemons[d].api.post(&format!("/v1/workspaces/{}/checkout", ws.id), &body).await?;
@@ -6525,6 +6673,12 @@ enum Flow {
     /// live, and an agent can exit between the frame you clicked and the click
     /// arriving.
     OpenFleetRow,
+    /// `w` on BOOTH: the WORKTREE window for the project under the cursor.
+    FleetWorktrees,
+    /// Enter in that window.
+    OpenWorktree(chrome::worktrees::Plan),
+    /// `M` on BOOTH: pick the worktree to list this agent under.
+    MoveFleetAgent,
     /// Start an agent in the project BOOTH's cursor is in. `pick` forces the
     /// chooser open even where the project names one.
     NewFleetAgent {
@@ -7130,6 +7284,8 @@ fn handle_fleet_key(k: event::KeyEvent, view: &View, rows: usize) -> Option<Flow
         // machines is the same list with worse names.
         event::KeyCode::Char('z') => Some(Flow::FoldFleetRow),
         event::KeyCode::Char('Z') => Some(Flow::FoldFleetAll),
+        event::KeyCode::Char('w') if rows > 0 => Some(Flow::FleetWorktrees),
+        event::KeyCode::Char('M') if rows > 0 => Some(Flow::MoveFleetAgent),
         _ => None,
     }
 }
@@ -8064,6 +8220,9 @@ fn handle_overlay_key(k: event::KeyEvent, view: &mut View) -> Flow {
     if matches!(view.overlay, Some(Overlay::Search(_))) {
         return handle_search_key(k, view);
     }
+    if matches!(view.overlay, Some(Overlay::Worktrees(_))) {
+        return handle_worktree_key(k, view);
+    }
     // The second half of `gg`, `gt` or `gT`: the `g` opened the git menu, and
     // this key says it was a motion after all. None of the three means anything
     // to the menu itself, so nothing it does is lost.
@@ -8294,6 +8453,20 @@ fn overlay_mouse(m: &event::MouseEvent, view: &mut View, cols: u16, rows: u16) -
             }
             Flow::Choose
         }
+        // A choice goes there; the lines under them turn what they say.
+        Overlay::Worktrees(w) => {
+            let under = row.checked_sub(3 + w.list_height());
+            match (w.choice_at(row), under) {
+                (Some(i), _) => {
+                    w.sel = i;
+                    return handle_worktree_key(key(event::KeyCode::Enter), view);
+                }
+                (None, Some(0)) => w.cycle_agent(),
+                (None, Some(1)) => w.cycle_base(),
+                _ => {}
+            }
+            Flow::Continue
+        }
         // Two rows above the hits: the query, then a blank.
         Overlay::Search(f) => {
             let Some(i) = row.checked_sub(2) else { return Flow::Continue };
@@ -8405,6 +8578,34 @@ fn confirm(view: &mut View) -> Flow {
             None => Flow::Continue,
         },
     }
+}
+
+/// Keys while the WORKTREE window is up. Letters are the name; `tab` is the
+/// agent to start and `shift-tab` what a new branch starts from.
+fn handle_worktree_key(k: event::KeyEvent, view: &mut View) -> Flow {
+    use event::KeyCode as K;
+    let Some(Overlay::Worktrees(w)) = view.overlay.as_mut() else { return Flow::Continue };
+    let chord = k.modifiers.intersects(event::KeyModifiers::CONTROL | event::KeyModifiers::ALT);
+    match k.code {
+        K::Esc => view.overlay = None,
+        K::Enter => match w.plan() {
+            Ok(plan) => {
+                view.overlay = None;
+                return Flow::OpenWorktree(plan);
+            }
+            Err(why) => view.flash = Some(why),
+        },
+        K::Down => w.move_sel(1),
+        K::Up => w.move_sel(-1),
+        K::BackTab => w.cycle_base(),
+        K::Tab => w.cycle_agent(),
+        K::Left => w.move_cursor(-1),
+        K::Right => w.move_cursor(1),
+        K::Backspace => w.backspace(),
+        K::Char(c) if !chord => w.insert(c),
+        _ => {}
+    }
+    Flow::Continue
 }
 
 /// Keys while the search box is up.
@@ -8897,10 +9098,10 @@ fn fleet_menu(
             let agent = all.iter().find(|a| a.daemon == at.daemon && a.agent.pane == at.pane)?;
             Some(tag_menu(at.daemon, at.workspace, agent.agent, all))
         }
-        chrome::BoothRow::Space { space, .. } => {
+        chrome::BoothRow::Space { space, .. } | chrome::BoothRow::Project { space, .. } => {
             Some(menu_overlay(chrome::MenuTarget::Tab(space.tab)))
         }
-        chrome::BoothRow::Machine { .. } => None,
+        chrome::BoothRow::Machine { .. } | chrome::BoothRow::Closed { .. } => None,
     }
 }
 
@@ -8993,6 +9194,10 @@ fn same_row(a: &chrome::BoothRow<'_>, b: &chrome::BoothRow<'_>) -> bool {
         (R::Machine { daemon: x, .. }, R::Machine { daemon: y, .. }) => x == y,
         (R::Space { space: x, .. }, R::Space { space: y, .. }) => {
             x.daemon == y.daemon && x.id == y.id
+        }
+        (R::Project { space: x, .. }, R::Project { space: y, .. })
+        | (R::Closed { space: x, .. }, R::Closed { space: y, .. }) => {
+            x.daemon == y.daemon && chrome::repo_key(x) == chrome::repo_key(y)
         }
         (R::Agent { sel: x, .. }, R::Agent { sel: y, .. }) => x == y,
         _ => false,
@@ -9464,6 +9669,11 @@ fn paste_text(
                 return Flow::Search(f.query.clone());
             }
             Overlay::Dialog(d) => d.paste(&text),
+            Overlay::Worktrees(w) => {
+                for c in as_one_line(&text).chars() {
+                    w.insert(c);
+                }
+            }
             Overlay::List(_) | Overlay::Confirm(_) => {}
         }
         return Flow::Continue;
@@ -11122,6 +11332,7 @@ fn fleet_spaces<'a>(
             let n = all.iter().filter(mine).count();
             out.push(chrome::SpaceRow {
                 name: &tab.name,
+                cwd: &tab.cwd,
                 id: tab.id,
                 daemon: d,
                 agents: &all[first..first + n],
@@ -11136,10 +11347,18 @@ fn fleet_spaces<'a>(
                 // The running count of this walk, which is `tab_index`'s own
                 // order — see `SpaceRow::tab`.
                 tab: out.len(),
+                checkout: tab.checkout.as_ref(),
+                changes: tab.changes,
             });
         }
     }
     out
+}
+
+/// The folder a workspace is, as its daemon spells it.
+fn cwd_of(daemons: &[Daemon], daemon: usize, ws: SessionId) -> Option<&str> {
+    let tab = daemons.get(daemon)?.state.tabs.iter().find(|t| t.id == ws)?;
+    Some(&tab.cwd)
 }
 
 /// What BOOTH's cursor is sitting on, resolved away from the borrowed row list.
@@ -11160,6 +11379,24 @@ enum BoothCursor {
         daemon: usize,
         tab: usize,
         preferred: Option<String>,
+        /// What it is a worktree of, when it is drawn as one.
+        tree: Option<TreePlace>,
+    },
+    /// A project with several worktrees open. `id`, `tab` and `preferred` are
+    /// its main checkout's.
+    Project {
+        name: String,
+        machine: String,
+        key: String,
+        id: SessionId,
+        daemon: usize,
+        tab: usize,
+        preferred: Option<String>,
+    },
+    /// The row of worktrees that are not open.
+    Closed {
+        machine: String,
+        key: String,
     },
     /// Index into the fleet list, which is what [`fleet_route`] resolves.
     Agent {
@@ -11167,6 +11404,43 @@ enum BoothCursor {
     },
     /// The fleet is empty, or the cursor has outrun it.
     Nothing,
+}
+
+/// What removing or closing a worktree needs to know about it.
+#[derive(Debug, Clone, PartialEq)]
+struct TreePlace {
+    is_main: bool,
+    branch: Option<String>,
+    cwd: String,
+    changes: usize,
+    /// Agents that end with it.
+    agents: usize,
+    /// Another open checkout of the same repository.
+    base: Option<SessionId>,
+}
+
+fn tree_place(
+    daemons: &[Daemon],
+    spaces: &[chrome::SpaceRow<'_>],
+    space: &chrome::SpaceRow<'_>,
+) -> Option<TreePlace> {
+    let c = space.checkout?;
+    let tab = daemons.get(space.daemon)?.state.tabs.iter().find(|t| t.id == space.id)?;
+    let mut kin: Vec<_> = spaces
+        .iter()
+        .filter(|s| s.daemon == space.daemon && s.id != space.id)
+        .filter_map(|s| s.checkout.filter(|k| k.key == c.key).map(|k| (!k.is_main, s.id)))
+        .collect();
+    kin.sort_by_key(|(linked, _)| *linked);
+    Some(TreePlace {
+        is_main: c.is_main,
+        branch: c.branch.clone(),
+        cwd: tab.cwd.clone(),
+        changes: space.changes,
+        // One that was moved here goes back to its own worktree instead.
+        agents: space.agents.iter().filter(|a| a.agent.moved_from.is_none()).count(),
+        base: kin.first().map(|(_, id)| *id),
+    })
 }
 
 /// Resolve BOOTH's cursor.
@@ -11183,7 +11457,20 @@ fn booth_cursor(daemons: &[Daemon], hosts: &[Option<String>], view: &View) -> Bo
         Some(chrome::BoothRow::Machine { label, daemon, .. }) => {
             BoothCursor::Machine { label: (*label).to_string(), daemon: *daemon }
         }
-        Some(chrome::BoothRow::Space { space, machine, .. }) => BoothCursor::Space {
+        Some(chrome::BoothRow::Project { space, machine, .. }) => BoothCursor::Project {
+            name: space.checkout.map_or(space.name, |c| &c.project).to_string(),
+            machine: (*machine).to_string(),
+            key: chrome::repo_key(space),
+            tab: space.tab,
+            id: space.id,
+            daemon: space.daemon,
+            preferred: space.preferred.map(str::to_string),
+        },
+        Some(chrome::BoothRow::Closed { space, machine, .. }) => {
+            BoothCursor::Closed { machine: (*machine).to_string(), key: chrome::repo_key(space) }
+        }
+        Some(chrome::BoothRow::Space { space, machine, tree, .. }) => BoothCursor::Space {
+            tree: tree.then(|| tree_place(daemons, &spaces, space)).flatten(),
             name: space.name.to_string(),
             machine: (*machine).to_string(),
             tab: space.tab,
@@ -11490,11 +11777,14 @@ fn follow_new_agent(
     // asking `hosts` directly here would spell "local" a second time and get it
     // wrong on the day that default changes.
     if let Some(machine) = machines.get(all[sel].daemon).map(|m| m.label) {
-        if view.folds.space_folded(machine, all[sel].workspace_id) {
-            view.folds.toggle_space(machine, all[sel].workspace_id);
+        if let Some(cwd) = cwd_of(daemons, daemon, all[sel].workspace_id) {
+            if view.folds.space_folded(machine, cwd) {
+                view.folds.toggle_space(machine, cwd);
+            }
         }
     }
     let spaces = fleet_spaces(daemons, &all, None);
+    unfold_project(view, &spaces, &machines, all[sel].daemon, all[sel].workspace_id);
     let rows = chrome::booth_rows(&spaces, &machines, &view.folds, &view.arrange);
     let Some(row) =
         rows.iter().position(|r| matches!(r, chrome::BoothRow::Agent { sel: s, .. } if *s == sel))
@@ -11669,7 +11959,7 @@ fn open_fleet_row(daemons: &[Daemon], hosts: &[Option<String>], view: &mut View)
             (row.daemon, row.workspace_id, Some(row.agent.pane))
         }
         // The row already knows its chip — see `SpaceRow::tab`.
-        BoothCursor::Space { tab, .. } => {
+        BoothCursor::Space { tab, .. } | BoothCursor::Project { tab, .. } => {
             if tab >= tab_index(daemons, hosts).len() {
                 return false;
             }
@@ -11682,7 +11972,9 @@ fn open_fleet_row(daemons: &[Daemon], hosts: &[Option<String>], view: &mut View)
         }
         // A machine is not a place. `z` is what a press on one means, and the
         // key that folds is not the key that travels.
-        BoothCursor::Machine { .. } | BoothCursor::Nothing => return false,
+        BoothCursor::Machine { .. } | BoothCursor::Closed { .. } | BoothCursor::Nothing => {
+            return false
+        }
     };
     // By id, not by name. Two machines routinely have a project of the same
     // name open and one machine may have two, so matching the label would go to
@@ -11707,6 +11999,342 @@ fn open_fleet_row(daemons: &[Daemon], hosts: &[Option<String>], view: &mut View)
         }
     }
     true
+}
+
+/// Open the project a workspace is a worktree of, if it is folded.
+fn unfold_project(
+    view: &mut View,
+    spaces: &[chrome::SpaceRow<'_>],
+    machines: &[chrome::MachineRow<'_>],
+    daemon: usize,
+    ws: SessionId,
+) {
+    let Some(space) = spaces.iter().find(|s| s.daemon == daemon && s.id == ws) else { return };
+    let Some(machine) = machines.get(daemon).map(|m| m.label) else { return };
+    let key = chrome::repo_key(space);
+    if view.folds.project_folded(machine, &key) {
+        view.folds.toggle_project(machine, &key);
+    }
+}
+
+/// Put BOOTH's cursor on a workspace's row. False while the fleet has none.
+fn show_fleet_space(
+    daemons: &[Daemon],
+    hosts: &[Option<String>],
+    view: &mut View,
+    daemon: usize,
+    ws: SessionId,
+) -> bool {
+    let all = all_agent_rows(daemons, hosts);
+    let machines = machine_rows(daemons, hosts, &all);
+    let spaces = fleet_spaces(daemons, &all, None);
+    unfold_project(view, &spaces, &machines, daemon, ws);
+    let rows = chrome::booth_rows(&spaces, &machines, &view.folds, &view.arrange);
+    let at = rows.iter().position(|r| {
+        matches!(r, chrome::BoothRow::Space { space, .. } if space.daemon == daemon && space.id == ws)
+    });
+    let Some(at) = at else { return false };
+    view.booth_sel = at;
+    view.focus = Focus::AllAgents;
+    true
+}
+
+/// `z` on the not-open row folds the project it is in.
+fn fold_cursors_project(
+    daemons: &[Daemon],
+    hosts: &[Option<String>],
+    view: &mut View,
+    machine: &str,
+    key: &str,
+) {
+    let all = all_agent_rows(daemons, hosts);
+    let machines = machine_rows(daemons, hosts, &all);
+    let spaces = fleet_spaces(daemons, &all, None);
+    let rows = chrome::booth_rows(&spaces, &machines, &view.folds, &view.arrange);
+    let want = chrome::FleetKey::Project(machine.to_string(), key.to_string());
+    if let Some(at) = want.row_in(&rows) {
+        view.booth_sel = at;
+        view.folds.toggle_project(machine, key);
+    }
+}
+
+/// The workspace BOOTH's cursor is in, whatever kind of row it is on.
+fn fleet_workspace(
+    daemons: &[Daemon],
+    hosts: &[Option<String>],
+    view: &View,
+) -> Option<(usize, SessionId)> {
+    let all = all_agent_rows(daemons, hosts);
+    let machines = machine_rows(daemons, hosts, &all);
+    let spaces = fleet_spaces(daemons, &all, None);
+    let rows = chrome::booth_rows(&spaces, &machines, &view.folds, &view.arrange);
+    match rows.get(view.booth_sel)? {
+        chrome::BoothRow::Space { space, .. }
+        | chrome::BoothRow::Project { space, .. }
+        | chrome::BoothRow::Closed { space, .. } => Some((space.daemon, space.id)),
+        chrome::BoothRow::Agent { row, .. } => Some((row.daemon, row.workspace_id)),
+        chrome::BoothRow::Machine { .. } => None,
+    }
+}
+
+/// `w`: the WORKTREE window for the project the cursor is in.
+async fn worktree_window(
+    daemons: &[Daemon],
+    hosts: &[Option<String>],
+    view: &View,
+) -> Result<Overlay> {
+    use butai_protocol::api::{BranchesDto, WorktreeDto};
+    let Some((daemon, ws)) = fleet_workspace(daemons, hosts, view) else {
+        anyhow::bail!("put the cursor on a project to open a worktree of it")
+    };
+    let d = &daemons[daemon];
+    let tab = d.state.tabs.iter().find(|t| t.id == ws);
+    let name = tab.map_or("this folder", |t| &t.name);
+    let trees: Vec<WorktreeDto> =
+        d.api.get_as(&format!("/v1/workspaces/{ws}/git/worktrees")).await.unwrap_or_default();
+    // A bare repository lists itself first, with no HEAD: there is nothing
+    // there to open.
+    let trees: Vec<WorktreeDto> = trees.into_iter().filter(|t| !t.head.is_empty()).collect();
+    if trees.is_empty() {
+        anyhow::bail!("{name} is not a Git repository, so it has no worktrees: run git init first")
+    }
+    if trees[0].head.chars().all(|c| c == '0') {
+        anyhow::bail!("{name} has no commits yet: a worktree needs one to start from")
+    }
+    let branches: BranchesDto = d.api.get_as(&format!("/v1/workspaces/{ws}/branches")).await?;
+    let agents: Vec<String> = d.api.get_as("/v1/agents").await.unwrap_or_default();
+    let preferred = tab
+        .and_then(|t| t.autostart.first().cloned())
+        .or_else(|| view.pinned_agent.clone())
+        .and_then(|p| agents.iter().position(|a| *a == p));
+    let agent = preferred.or((!agents.is_empty()).then_some(0));
+    let bases = trees
+        .iter()
+        .filter_map(|t| {
+            let branch = chrome::worktrees::tree_name(t.branch.as_deref(), &t.head);
+            Some(chrome::worktrees::Base { branch, ws: t.workspace? })
+        })
+        .collect();
+    let project = tab.and_then(|t| t.checkout.as_ref()).map_or(name, |c| &c.project).to_string();
+    Ok(Overlay::Worktrees(chrome::worktrees::WorktreeOverlay {
+        daemon,
+        project,
+        query: String::new(),
+        cursor: 0,
+        trees,
+        branches: branches.branches,
+        sel: 0,
+        agents,
+        agent,
+        bases,
+        base: 0,
+    }))
+}
+
+/// A worktree job that finished off the loop.
+struct TreeReady {
+    daemon: usize,
+    ws: SessionId,
+    said: String,
+    /// Start this in it, and follow it.
+    agent: Option<String>,
+    /// Put the cursor on its row.
+    go: bool,
+}
+
+/// Wait for the workspace's git operation to end, and say why if it failed.
+async fn git_done(api: &crate::api::Api, ws: SessionId) -> Result<()> {
+    use butai_protocol::api::GitOpDto;
+    // Bounded, not patient: past this the operation is still running and still
+    // shown in the workspace's own CHANGES rail.
+    for _ in 0..1200 {
+        let op: Option<GitOpDto> = api.get_as(&format!("/v1/workspaces/{ws}/git/op")).await?;
+        match op {
+            Some(op) if op.running => {}
+            Some(op) if op.ok == Some(false) => anyhow::bail!("{}", op.summary),
+            _ => return Ok(()),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("git is still working on it")
+}
+
+/// Carry out what the WORKTREE window asked for: make the checkout if there is
+/// none, open it if it is not open, and hand back where to go.
+async fn open_worktree(api: &crate::api::Api, plan: chrome::worktrees::Plan) -> Result<TreeReady> {
+    use butai_protocol::api::WorkspaceSummary;
+    if let Some(new_branch) = plan.create {
+        let body = serde_json::json!({
+            "path": plan.path, "branch": plan.branch, "new_branch": new_branch
+        });
+        api.post(&format!("/v1/workspaces/{}/git/worktree", plan.base), &body).await?;
+        git_done(api, plan.base).await?;
+    }
+    let ws = match plan.open {
+        Some(ws) => ws,
+        None => {
+            let body = serde_json::json!({ "path": plan.path });
+            let reply = api.post("/v1/workspaces", &body).await?;
+            let reply: serde_json::Value = serde_json::from_slice(&reply)?;
+            let id = reply.get("id").and_then(|i| i.as_u64());
+            SessionId(id.ok_or_else(|| anyhow::anyhow!("the daemon named no workspace: {reply}"))?)
+        }
+    };
+    // Until its first scan lands it does not know what it is a worktree of, and
+    // would be drawn beside its project for a moment instead of in it.
+    for _ in 0..50 {
+        let list: Vec<WorkspaceSummary> = api.get_as("/v1/workspaces").await?;
+        if list.iter().any(|w| w.id == ws && w.checkout.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let did = if plan.create.is_some() { "created" } else { "opened" };
+    Ok(TreeReady {
+        daemon: plan.daemon,
+        ws,
+        said: format!("{did} {}", plan.branch),
+        agent: plan.agent,
+        go: true,
+    })
+}
+
+/// Close a worktree and delete its folder, then its branch if git agrees it is
+/// merged. Never forced: what git will not delete stays.
+async fn remove_worktree(
+    api: &crate::api::Api,
+    daemon: usize,
+    ws: SessionId,
+    base: SessionId,
+    path: &str,
+    branch: Option<String>,
+) -> Result<TreeReady> {
+    use butai_protocol::api::{AgentDto, ChangesDto, WorkspaceSummary, WorktreeDto};
+    // Asked again now: the count on the row can be a scan old, and closing it
+    // first and finding out after would have ended its agents for nothing.
+    let now: ChangesDto = api.get_as(&format!("/v1/workspaces/{ws}/changes")).await?;
+    let n = now.staged.len() + now.unstaged.len() + now.conflicted.len();
+    if n > 0 {
+        anyhow::bail!("not removed: {n} uncommitted file{}", if n == 1 { "" } else { "s" })
+    }
+    let trees: Vec<WorktreeDto> =
+        api.get_as(&format!("/v1/workspaces/{base}/git/worktrees")).await?;
+    if trees.iter().any(|t| t.workspace == Some(ws) && t.locked) {
+        anyhow::bail!("not removed: it is locked (git worktree unlock)")
+    }
+    let list: Vec<WorkspaceSummary> = api.get_as("/v1/workspaces").await?;
+    let here = list.iter().find(|w| w.id == ws).and_then(|w| w.checkout.as_ref());
+    let here = here.ok_or_else(|| anyhow::anyhow!("not removed: still reading it, try again"))?;
+    if here.branch.is_none() && here.ahead > 0 {
+        anyhow::bail!("not removed: it has commits that are on no branch")
+    }
+    // An agent started here and moved away still runs in this folder.
+    let kin = |w: &&WorkspaceSummary| {
+        w.id != ws && w.checkout.as_ref().is_some_and(|c| c.key == here.key)
+    };
+    let folder = path.trim_end_matches('/').rsplit('/').next();
+    for w in list.iter().filter(kin) {
+        let agents: Vec<AgentDto> = api.get_as(&format!("/v1/workspaces/{}/agents", w.id)).await?;
+        let from_here = |a: &&AgentDto| {
+            a.exited.is_none()
+                && a.moved_from.is_some()
+                && (a.moved_from == here.branch || a.moved_from.as_deref() == folder)
+        };
+        if let Some(a) = agents.iter().find(from_here) {
+            anyhow::bail!("not removed: {} was started here and still runs in it", a.title)
+        }
+    }
+    api.delete(&format!("/v1/workspaces/{ws}")).await?;
+    let path = urlencode(path);
+    api.delete(&format!("/v1/workspaces/{base}/git/worktree?path={path}")).await?;
+    git_done(api, base).await?;
+    let said = match branch {
+        None => "removed the worktree".to_string(),
+        Some(b) => {
+            let route = format!("/v1/workspaces/{base}/git/branch?name={}", urlencode(&b));
+            match api.delete(&route).await {
+                Ok(_) => format!("removed {b}, folder and branch"),
+                Err(_) => format!("removed the folder; branch {b} has unmerged commits and stays"),
+            }
+        }
+    };
+    Ok(TreeReady { daemon, ws: base, said, agent: None, go: false })
+}
+
+/// `x` on a row of BOOTH's that is not an agent.
+fn ask_close_fleet(view: &mut View, at: BoothCursor) {
+    match at {
+        BoothCursor::Space {
+            daemon,
+            id,
+            name,
+            tree: Some(TreePlace { is_main: false, branch, cwd, changes, agents, base: Some(base) }),
+            ..
+        } => {
+            let remove = match changes {
+                0 => "remove it   deletes the folder, and the branch if merged".to_string(),
+                1 => "remove it   not yet: 1 uncommitted file".to_string(),
+                n => format!("remove it   not yet: {n} uncommitted files"),
+            };
+            let ends = match agents {
+                0 => String::new(),
+                1 => " · ends 1 agent".to_string(),
+                n => format!(" · ends {n} agents"),
+            };
+            view.overlay = Some(Overlay::List(ListOverlay {
+                title: format!("WORKTREE {}{ends}", branch.as_deref().unwrap_or(&name)),
+                items: vec!["close it    keeps the folder and the branch".into(), remove],
+                values: None,
+                sel: 0,
+                kind: ListKind::CloseWorktree { daemon, workspace: id, base, path: cwd, branch },
+                meters: None,
+                anchor: None,
+            }));
+        }
+        BoothCursor::Space { daemon, id, name, .. } => {
+            view.overlay = Some(close_workspace_confirm(daemon, id, &name));
+        }
+        BoothCursor::Project { name, .. } => {
+            view.flash = Some(format!("{name} has several worktrees open: x on each closes it"));
+        }
+        BoothCursor::Closed { .. } => view.flash = Some("those are not open".into()),
+        _ => view.flash = Some("nothing selected".into()),
+    }
+}
+
+/// `M`: the other open worktrees the agent under the cursor could be listed in.
+fn move_agent_menu(
+    daemons: &[Daemon],
+    hosts: &[Option<String>],
+    view: &View,
+) -> std::result::Result<Overlay, String> {
+    let all = all_agent_rows(daemons, hosts);
+    let at = booth_selected_agent(daemons, hosts, view)
+        .and_then(|sel| fleet_route(&all, sel))
+        .ok_or("put the cursor on an agent to move it")?;
+    let spaces = fleet_spaces(daemons, &all, None);
+    let here = spaces
+        .iter()
+        .find(|s| s.daemon == at.daemon && s.id == at.workspace)
+        .and_then(|s| s.checkout)
+        .ok_or("agents move between worktrees: this one is in none, or its butai is too old")?;
+    let to: Vec<&chrome::SpaceRow<'_>> = spaces
+        .iter()
+        .filter(|s| s.daemon == at.daemon && s.id != at.workspace)
+        .filter(|s| s.checkout.is_some_and(|c| c.key == here.key))
+        .collect();
+    if to.is_empty() {
+        return Err("no other worktree of this project is open: w opens one".into());
+    }
+    Ok(Overlay::List(ListOverlay {
+        title: "MOVE AGENT TO".into(),
+        items: to.iter().map(|s| s.tree_name()).collect(),
+        values: Some(to.iter().map(|s| s.id.to_string()).collect()),
+        sel: 0,
+        kind: ListKind::MoveAgent { daemon: at.daemon, workspace: at.workspace, pane: at.pane },
+        meters: None,
+        anchor: None,
+    }))
 }
 
 /// The agent picker, opened against a project of BOOTH's fleet.
@@ -11756,9 +12384,8 @@ fn fold_cursors_space(daemons: &[Daemon], hosts: &[Option<String>], view: &mut V
         return;
     };
     let chrome::BoothRow::Space { space, machine, .. } = rows[header] else { return };
-    let (machine, id) = (machine.to_string(), space.id);
     view.booth_sel = header;
-    view.folds.toggle_space(&machine, id);
+    view.folds.toggle_space(machine, space.cwd);
 }
 
 /// Keep BOOTH's cursor, and the stage that follows it, on the same chat when
@@ -13181,6 +13808,7 @@ mod tests {
         state: butai_protocol::api::AgentState,
     ) -> butai_protocol::api::AgentDto {
         butai_protocol::api::AgentDto {
+            moved_from: None,
             pane: PaneId(pane),
             title: title.into(),
             state,
@@ -15602,12 +16230,15 @@ name = \"terminal\"
         use butai_protocol::SessionId;
         let space = |name, daemon, first: usize, tab| chrome::SpaceRow {
             name,
+            cwd: name,
             id: SessionId(1),
             daemon,
             agents: &fleet[first..first + 1],
             first,
             preferred: Some("claude"),
             tab,
+            checkout: None,
+            changes: 0,
         };
         vec![
             chrome::BoothRow::Machine { label: "local", agents: 1, daemon: 0, folded: false },
@@ -15615,15 +16246,31 @@ name = \"terminal\"
                 space: space("proj", 0, 0, 0),
                 machine: "local",
                 folded: false,
+                tree: false,
             },
-            chrome::BoothRow::Agent { row: fleet[0], sel: 0, depth: 0, trail: 0, last: true },
+            chrome::BoothRow::Agent {
+                row: fleet[0],
+                sel: 0,
+                depth: 0,
+                trail: 0,
+                last: true,
+                tree: false,
+            },
             chrome::BoothRow::Machine { label: "gpu-box", agents: 1, daemon: 1, folded: false },
             chrome::BoothRow::Space {
                 space: space("infra", 1, 1, 1),
                 machine: "gpu-box",
                 folded: false,
+                tree: false,
             },
-            chrome::BoothRow::Agent { row: fleet[1], sel: 1, depth: 0, trail: 0, last: true },
+            chrome::BoothRow::Agent {
+                row: fleet[1],
+                sel: 1,
+                depth: 0,
+                trail: 0,
+                last: true,
+                tree: false,
+            },
         ]
     }
 
@@ -18349,6 +18996,51 @@ Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
         assert!(cfg.ui.zen);
         assert_eq!(cfg.ui.booth_fleet, None, "zen wrote the widths too");
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Folds come back after a restart, on the same folder whatever number the
+    /// daemon gives it, and opening everything leaves no key behind.
+    #[test]
+    fn folds_in_booth_are_remembered() {
+        let dir = std::env::temp_dir().join(format!("butai-folds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[booth]\norder = \"a-z\" # mine\n").unwrap();
+        let load = || {
+            let (cfg, warnings) = crate::config::Config::load_from(&path);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(cfg.booth.order, "a-z");
+            chrome::Folds::from_config(&cfg.booth)
+        };
+
+        let mut view = View::default();
+        let mut saved = SavedLayout::of(&view);
+        view.folds.toggle_machine("gpu-box");
+        view.folds.toggle_space("local", "/code/tides");
+        view.folds.toggle_project("local", "/code/harbour/.git");
+        assert!(!remember_layout(&mut view, &mut saved, &path));
+
+        let back = load();
+        assert!(back.machine_folded("gpu-box") && !back.machine_folded("local"));
+        assert!(back.space_folded("local", "/code/tides"));
+        assert!(!back.space_folded("gpu-box", "/code/tides"), "another machine's");
+        assert!(back.project_folded("local", "/code/harbour/.git"));
+
+        // The gauges are not kept, so opening one writes nothing.
+        let before = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        view.folds.toggle_expanded("local");
+        remember_layout(&mut view, &mut saved, &path);
+        assert!(!path.exists());
+        std::fs::write(&path, before).unwrap();
+
+        view.folds.toggle_machine("gpu-box");
+        view.folds.toggle_space("local", "/code/tides");
+        view.folds.toggle_project("local", "/code/harbour/.git");
+        remember_layout(&mut view, &mut saved, &path);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("folded") && text.contains("# mine"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

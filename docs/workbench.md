@@ -1068,8 +1068,39 @@ status strip to the header. `z` on an *agent* folds the
 project it is in and takes the cursor up to that row, which is the only move that
 leaves the cursor on something you can still see.
 
+What you fold is remembered, per machine and folder, and is still folded the
+next time you open butai ([`[booth]`](configuration.md#booth)).
+
 Folding is a filter over the order and never a second ordering: a folded row is
 simply not emitted and the rows around it keep the positions they had.
+
+#### Worktrees in BOOTH
+
+When two or more checkouts of one repository are open on a machine, BOOTH lists
+them under one project row, each worktree by its branch, with its agents below.
+With one checkout open the list looks as it did. Projects and worktrees have
+their own colours (the `project` and `worktree` theme roles). A worktree row
+shows `±n` for changed files and `↑n` for commits not pushed, or not in the main
+checkout when the branch tracks nothing. Worktrees on disk that are not open are
+counted on one last row.
+
+- **`w`** opens the WORKTREE window for the project under the cursor. Type to
+  find a worktree or name a new branch; matches come first and "create" last.
+  `tab` picks the agent to start (or none), `shift-tab` what a new branch starts
+  from. New ones land beside the main checkout, as in [git.md](git.md). A second
+  checkout opens with its shell only: `.butai.toml` autostart does not run again.
+- **`M`** on an agent moves it, and its helpers, to another open worktree of the
+  same project. Only where it is listed changes: the process keeps running in the
+  folder it started in, and the row says `from BRANCH`. It restarts in that
+  folder, because that is where its conversation is kept. Closing the worktree it
+  visits sends it back.
+- **`x`** on a worktree offers to close it, or to remove it from disk as well.
+  Removal deletes the branch only if it is merged. It is refused when there are
+  uncommitted files, when the worktree is locked, when its commits are on no
+  branch, or while an agent that started there still runs elsewhere.
+
+Each worktree is still a workspace with its own tab. The browser client does not
+draw this layer yet.
 
 **The compute column** shows one summary line per collapsed machine: its name,
 agent count, a meter where space allows, and the busiest resource reading.

@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use butai_protocol::api::{self, RepoState, AHEAD_BEHIND_CAP};
+use butai_protocol::api::{CheckoutDto, ClosedWorktreeDto};
 use git2::{Repository, Status, StatusOptions};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +81,80 @@ pub struct GitSnapshot {
     /// workspace cwd, which may be deeper. See [`GitPane::repo_root`].
     repo_root: PathBuf,
     head: HeadInfo,
+    checkout: Option<Checkout>,
+}
+
+/// A checkout, and where it really is: `closed` holds canonical paths, and a
+/// workspace opened through a symlink has to match its own.
+pub(crate) struct Checkout {
+    pub path: PathBuf,
+    pub dto: CheckoutDto,
+}
+
+/// The git directory a checkout shares with every worktree of its repository.
+/// A linked worktree's own directory names it in a `commondir` file.
+pub(crate) fn common_dir(repo: &Repository) -> Option<PathBuf> {
+    let own = repo.path();
+    match std::fs::read_to_string(own.join("commondir")) {
+        Ok(rel) => own.join(rel.trim()).canonicalize().ok(),
+        Err(_) => own.canonicalize().ok(),
+    }
+}
+
+/// Which checkout of which repository `workdir` is, with every *other* linked
+/// worktree listed in `closed` — the core drops the ones that are open.
+///
+/// `None` for a folder inside a checkout: two workspaces on one checkout are
+/// not two worktrees of it.
+fn checkout_of(repo: &Repository, workdir: &Path, head: &HeadInfo) -> Option<Checkout> {
+    let here = workdir.canonicalize().ok()?;
+    if repo.workdir()?.canonicalize().ok()? != here {
+        return None;
+    }
+    let common = common_dir(repo)?;
+    let main = common.file_name().filter(|n| *n == ".git").and_then(|_| common.parent());
+    let named = main.unwrap_or(&common);
+    let project = named.file_name()?.to_string_lossy().trim_end_matches(".git").to_string();
+    let oid = repo.head().ok().and_then(|h| h.target());
+    let mut out = CheckoutDto {
+        key: common.to_string_lossy().into_owned(),
+        project,
+        is_main: main == Some(here.as_path()),
+        branch: (!head.detached).then(|| head_shorthand(repo)).filter(|_| oid.is_some()),
+        head: oid.map(|o| o.to_string()[..7].to_string()).unwrap_or_default(),
+        ahead: head.ahead,
+        closed: Vec::new(),
+    };
+    if !out.is_main {
+        let main_repo = main.and_then(|m| Repository::open(m).ok());
+        let main_oid = main_repo.as_ref().and_then(|r| r.head().ok()).and_then(|h| h.target());
+        if let (None, Some(local), Some(base)) = (&head.upstream, oid, main_oid) {
+            if let Ok((ahead, _)) = repo.graph_ahead_behind(local, base) {
+                out.ahead = ahead.min(AHEAD_BEHIND_CAP);
+            }
+        }
+        if let (Some(m), Some(r)) = (main, main_repo.as_ref()) {
+            out.closed.push(ClosedWorktreeDto {
+                path: m.to_string_lossy().into_owned(),
+                branch: r.head().ok().filter(|h| h.is_branch()).map(|_| head_shorthand(r)),
+            });
+        }
+    }
+    for name in repo.worktrees().ok()?.iter().flatten() {
+        let Ok(w) = repo.find_worktree(name) else { continue };
+        // Its folder is gone; `git worktree prune` is what clears the record.
+        let Ok(path) = w.path().canonicalize() else { continue };
+        if path == here {
+            continue;
+        }
+        // Read rather than opened: one small file against a whole repository
+        // handle, for every worktree on every scan.
+        let branch = std::fs::read_to_string(common.join("worktrees").join(name).join("HEAD"))
+            .ok()
+            .and_then(|h| h.trim().strip_prefix("ref: refs/heads/").map(str::to_string));
+        out.closed.push(ClosedWorktreeDto { path: path.to_string_lossy().into_owned(), branch });
+    }
+    Some(Checkout { path: here, dto: out })
 }
 
 /// Everything about HEAD and its upstream that [`GitPane::to_dto`] reports.
@@ -114,6 +189,8 @@ pub struct GitPane {
     /// Every path a tree marker should light up, per filter. Rebuilt whenever
     /// the rows change and never on the way out — see [`Marked`].
     marked: Arc<Marked>,
+    /// Which checkout this is, refreshed with each snapshot.
+    checkout: Option<Checkout>,
 }
 
 /// The paths a `●` belongs on, closed over their ancestors.
@@ -210,6 +287,7 @@ impl GitPane {
             branch: "…".into(),
             head: HeadInfo::default(),
             marked: Arc::new(Marked::default()),
+            checkout: None,
         })
     }
 
@@ -260,11 +338,13 @@ impl GitPane {
                 branch: "no branch".into(),
                 repo_root: workdir.to_path_buf(),
                 head: HeadInfo::default(),
+                checkout: None,
             };
         };
         let branch = head_shorthand(&repo);
         let repo_root = worktree_root_as_spelled(workdir, repo.workdir());
         let head = head_info(&repo);
+        let checkout = checkout_of(&repo, workdir, &head);
 
         let mut opts = StatusOptions::new();
         opts.include_untracked(true).recurse_untracked_dirs(true);
@@ -277,7 +357,7 @@ impl GitPane {
                 // where a failed scan is now visible at all.
                 tracing::warn!("git status in {}: {e}", workdir.display());
                 rows.push(Row::Empty("status failed"));
-                return GitSnapshot { rows, branch, repo_root, head };
+                return GitSnapshot { rows, branch, repo_root, head, checkout };
             }
         };
 
@@ -309,7 +389,7 @@ impl GitPane {
 
         sections.commits = recent_commits(&repo, 15).unwrap_or_default();
         rows.extend(layout_rows(sections));
-        GitSnapshot { rows, branch, repo_root, head }
+        GitSnapshot { rows, branch, repo_root, head, checkout }
     }
 
     /// Split the current rows back into their three sections, so an optimistic
@@ -392,6 +472,7 @@ impl GitPane {
         self.branch = snap.branch;
         self.repo_root = snap.repo_root;
         self.head = snap.head;
+        self.checkout = snap.checkout;
         // After `repo_root`, never before: the marker paths are rooted at it.
         self.rebuild_marked();
     }
@@ -689,6 +770,15 @@ impl GitPane {
     }
 
     /// Commits ahead of and behind the upstream. Both zero without one.
+    pub(crate) fn place(&self) -> Option<&CheckoutDto> {
+        self.checkout.as_ref().map(|c| &c.dto)
+    }
+
+    /// Where its checkout really is, symlinks resolved.
+    pub(crate) fn checkout_path(&self) -> Option<&Path> {
+        self.checkout.as_ref().map(|c| c.path.as_path())
+    }
+
     pub fn ahead_behind(&self) -> (usize, usize) {
         (self.head.ahead, self.head.behind)
     }

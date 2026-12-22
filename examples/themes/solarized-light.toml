@@ -40,6 +40,9 @@ info      = "#2aa198"  # cyan
 ok        = "#859900"  # green
 attention = "#b58900"  # yellow
 danger    = "#dc322f"  # red
+project   = "#0f7a6c"
+project_band = "#e8efdc"
+worktree  = "#6c71c4"
 
 # Footer
 status_bg = "#eee8d5"  # base2

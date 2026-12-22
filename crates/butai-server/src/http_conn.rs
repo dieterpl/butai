@@ -416,6 +416,16 @@ async fn route(
                 (_, _, Err(e)) => ApiReply::BadRequest(e),
             }
         }
+        (&Method::POST, ["v1", "workspaces", id, "agents", pane, "move"]) => {
+            match (sid(id), pid(pane), parse::<MoveBody>(&body)) {
+                (Some(ws), Some(pane), Ok(b)) => {
+                    call(&events, ApiRequest::MoveAgent { ws, pane, to: b.to }).await
+                }
+                (None, _, _) => ApiReply::BadRequest(format!("bad workspace id {id:?}")),
+                (_, None, _) => ApiReply::BadRequest(format!("bad pane id {pane:?}")),
+                (_, _, Err(e)) => ApiReply::BadRequest(e),
+            }
+        }
         (&Method::POST, ["v1", "workspaces", id, "changes", "stage"]) => {
             match (sid(id), parse::<PathBody>(&body)) {
                 (Some(ws), Ok(b)) => {
@@ -1204,6 +1214,12 @@ struct ForkBody {
     /// As on a spawn — see `AgentDto::origin`.
     #[serde(default)]
     origin: Option<String>,
+}
+
+/// `POST .../agents/{pane}/move`: the workspace to list the agent under.
+#[derive(Deserialize)]
+struct MoveBody {
+    to: SessionId,
 }
 
 #[derive(Deserialize)]

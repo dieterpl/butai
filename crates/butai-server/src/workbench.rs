@@ -88,6 +88,10 @@ pub struct AgentMeta {
     /// spawned — see [`AgentDto::forked`](butai_protocol::api::AgentDto::forked).
     /// Decides what an explicit kill of the parent takes down with it.
     pub forked: bool,
+    /// The folder it was started in, once it is listed under another worktree.
+    /// `None` for an agent that never moved. A restart starts it here again:
+    /// its conversation is filed under this folder and opens from nowhere else.
+    pub home: Option<PathBuf>,
 }
 
 pub struct Workspace {

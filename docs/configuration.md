@@ -363,10 +363,10 @@ working its width out from the terminal's. `zen` is written when you toggle it.
 Moving a border writes only the four width keys, and toggling zen writes only
 `zen`.
 
-Some layout is deliberately not remembered. BOOTH's folds and expanded gauges,
-the `custom` fleet order made with `J`/`K`, and the tab order you drag are all
-keyed by the workspace ids a daemon hands out fresh every time it starts (see
-[`[booth]`](#booth)). Cursors and scroll positions are where you were, not how
+What is folded in BOOTH's fleet is remembered too, in [`[booth]`](#booth). Some
+layout is deliberately not: BOOTH's expanded gauges, and the `custom` fleet order
+made with `J`/`K` and the tab order you drag, which are keyed by the workspace
+ids a daemon hands out fresh every time it starts. Cursors and scroll positions are where you were, not how
 you laid the workbench out. The page you were on is
 [`[views]`](#views), which keeps BOOTH, SETTINGS and HELP out on purpose.
 
@@ -556,13 +556,16 @@ nothing.
 
 ### `[booth]`
 
-How BOOTH's fleet is ordered, and so the tab bar, whose chips follow the fleet.
-Written by the workbench when you pick an order (`o` on the fleet, or the order
+How BOOTH's fleet is ordered, and so the tab bar, whose chips follow the fleet,
+and what is folded in it. Written by the workbench when you fold a row, pick an order (`o` on the fleet, or the order
 chip on FLEET's bottom border) or move a row with `J`/`K`.
 
 | Key | Type | Default | Read by | What it changes |
 |---|---|---|---|---|
 | `order` | string | `"tree"` | client | One of `tree`, `needs you`, `newest`, `a-z`, `role`, `custom`. An unknown word is `tree`. |
+| `folded_machines` | list of strings | `[]` | client | Machines folded in the fleet, by label. |
+| `folded_projects` | list of strings | `[]` | client | Projects whose worktrees are folded away, as `machine:/repository/.git`. |
+| `folded` | list of strings | `[]` | client | Projects and worktrees whose chats are folded away, as `machine:/folder`. |
 
 ```toml
 [booth]
@@ -780,6 +783,7 @@ exactly as it was.
 | Disconnecting a machine (`alt-h`, the tab's row menu, or SETTINGS → MACHINES → **disconnect**) | removes that `[[remote]]` block |
 | SETTINGS → MACHINES → **forget**, on a configured machine that is not connected | removes that `[[remote]]` block — the half of a disconnect that is left over when there is no link to drop |
 | Picking a fleet order (`o` on BOOTH's fleet, or its order chip), or the first `J`/`K` that switches to `custom` | `[booth] order` |
+| Folding or unfolding a row of BOOTH's fleet (`z`, `Z`, its chevron) | the `folded` lists of `[booth]` |
 | Saving or deleting a template prompt in the `[prompts]` picker | that `[[prompts]]` block |
 | Changing space (`alt-o`, `alt-,`/`alt-.`, the spaces menu, a space button), about two seconds later — and at once when you leave the workspace or the workbench | one line of `[views]`, for the workspace you are in |
 

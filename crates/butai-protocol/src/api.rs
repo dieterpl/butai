@@ -141,6 +141,14 @@ pub struct AgentDto {
     /// the honest default from a daemon that predates forks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forked: bool,
+    /// The worktree this agent was started in, when it has since been moved to
+    /// the one it is listed under; `null` when it never moved.
+    ///
+    /// A move changes where the agent is *listed*. Its process keeps the folder
+    /// it was started in, so a client says so rather than let the row imply the
+    /// agent's own idea of where it is has changed.
+    #[serde(default)]
+    pub moved_from: Option<String>,
 }
 
 /// Where a chat can have been started from, as [`AgentDto::origin`] names it.
@@ -915,7 +923,7 @@ pub enum GitOp {
 }
 
 /// One checkout of a repository (`GET .../git/worktrees`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "protocol.ts"))]
 pub struct WorktreeDto {
     pub path: String,
@@ -1213,6 +1221,50 @@ pub struct WorkspaceSummary {
     /// Empty where the project has no workspace file, or names no agents.
     #[serde(default)]
     pub autostart: Vec<String>,
+    /// Which checkout of which repository this workspace is, or `null` when it
+    /// is not one: no repository, a folder *inside* a checkout, or a scan that
+    /// has not landed yet.
+    ///
+    /// It is what lets a client draw a project with several worktrees open as
+    /// one project. A daemon from before this field existed sends none, and its
+    /// workspaces are then drawn side by side, as they always were.
+    #[serde(default)]
+    pub checkout: Option<CheckoutDto>,
+}
+
+/// Where a workspace sits among the checkouts of its repository.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "protocol.ts"))]
+pub struct CheckoutDto {
+    /// The repository's shared git directory. Two workspaces with the same key
+    /// are worktrees of one project; the text itself means nothing else.
+    pub key: String,
+    /// The project's name: the main checkout's folder.
+    pub project: String,
+    /// The main checkout, as opposed to a linked worktree.
+    pub is_main: bool,
+    /// The branch checked out here, or `null` when HEAD is detached.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// HEAD's short commit id. Empty in a repository with no commits.
+    #[serde(default)]
+    pub head: String,
+    /// Commits not pushed to the upstream. A branch that tracks nothing counts
+    /// from the main checkout instead: what it has that the project does not.
+    #[serde(default)]
+    pub ahead: usize,
+    /// Worktrees of this repository with no workspace open on them.
+    #[serde(default)]
+    pub closed: Vec<ClosedWorktreeDto>,
+}
+
+/// A worktree that exists on disk and is not open in butai.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, export_to = "protocol.ts"))]
+pub struct ClosedWorktreeDto {
+    pub path: String,
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 /// A workspace with its full rail contents (detail view).
@@ -1804,6 +1856,13 @@ pub enum ApiRequest {
     AckPane {
         ws: SessionId,
         pane: PaneId,
+    },
+    /// List an agent, and its helpers, under another worktree of the same
+    /// project. Its process is not touched.
+    MoveAgent {
+        ws: SessionId,
+        pane: PaneId,
+        to: SessionId,
     },
     /// Replace an agent's [`role`](AgentDto::role) and [`labels`](AgentDto::labels)
     /// wholesale. A whole-list write rather than add/remove calls: the menu that

@@ -104,6 +104,12 @@ pub struct BoothConfig {
     /// `needs you`, `newest`, `a-z`, `role` or `custom`. Unset or unknown is
     /// `tree`.
     pub order: String,
+    /// Machines folded in the fleet, by label.
+    pub folded_machines: Vec<String>,
+    /// Projects whose worktrees are folded away: `machine:/repository/.git`.
+    pub folded_projects: Vec<String>,
+    /// Projects and worktrees whose chats are folded away: `machine:/folder`.
+    pub folded: Vec<String>,
 }
 
 /// One `[[prompts]]` block: a name to pick it by and the text it sends.
@@ -813,6 +819,23 @@ impl Config {
                 doc["booth"] = toml_edit::table();
             }
             doc["booth"]["order"] = toml_edit::value(label);
+        })
+    }
+
+    /// Remember what is folded in BOOTH's fleet, under `[booth]`. A list with
+    /// nothing in it is no key.
+    pub fn save_folds_at(path: &Path, folds: &crate::chrome::Folds) -> std::io::Result<()> {
+        edit_config(path, |doc| {
+            let booth = table(doc, "booth");
+            for (key, set) in folds.remembered() {
+                if set.is_empty() {
+                    if let Some(t) = booth.as_table_like_mut() {
+                        t.remove(key);
+                    }
+                } else {
+                    booth[key] = toml_edit::value(set.iter().collect::<toml_edit::Array>());
+                }
+            }
         })
     }
 
