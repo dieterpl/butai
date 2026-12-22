@@ -3501,6 +3501,8 @@ pub struct Theme {
     pub ok: Color,
     pub attention: Color,
     pub danger: Color,
+    pub machine: Color,
+    pub machine_band: Color,
     pub project: Color,
     pub project_band: Color,
     pub worktree: Color,
@@ -3532,6 +3534,8 @@ impl Theme {
             ok: to_ratatui(p.ok),
             attention: to_ratatui(p.attention),
             danger: to_ratatui(p.danger),
+            machine: to_ratatui(p.machine),
+            machine_band: to_ratatui(p.machine_band),
             project: to_ratatui(p.project),
             project_band: to_ratatui(p.project_band),
             worktree: to_ratatui(p.worktree),
@@ -5801,7 +5805,7 @@ fn draw_booth_page(
                 let cursor = fleet_cursor_row(view, first + i);
                 match row {
                     BoothRow::Machine { label, agents, folded, .. } => {
-                        let bg = theme.row_bg(cursor);
+                        let bg = if cursor { theme.row_bg(true) } else { theme.machine_band };
                         fill_row(buf, area.x, y, bound, bg);
                         put_str(
                             buf,
@@ -5815,7 +5819,8 @@ fn draw_booth_page(
                         let (text, moving) =
                             marquee(label, name_end.saturating_sub(name_x) as usize, view.tick);
                         out.wants_anim |= moving;
-                        put_str(buf, name_x, y, &text, name_end, Pen::new(theme.ink, bg));
+                        let pen = Pen { fg: theme.machine, bg, bold: true };
+                        put_str(buf, name_x, y, &text, name_end, pen);
                         // A machine with nothing open says so where its count
                         // goes. It is the machine you most want to know is
                         // there — and a bare `0` reads as a machine that lost
@@ -6228,7 +6233,7 @@ fn draw_compute_summary(
         y,
         &text,
         next,
-        Pen::new(if m.live { theme.ink } else { theme.faint }, theme.ground),
+        Pen::new(if m.live { theme.machine } else { theme.faint }, theme.ground),
     );
     moving
 }
@@ -13279,6 +13284,47 @@ mod tests {
         assert!(at("claude") < at("lead") && at("lead") < at("↗"), "{tree:?}");
         let codex = rows.iter().find(|r| r.contains("codex")).expect("codex in the fleet");
         assert!(codex.contains("codex "), "a name was cut for its tags: {codex:?}");
+    }
+
+    /// A computer has a colour of its own in BOOTH: on a band in the fleet, and
+    /// the same ink in COMPUTE unless it is away.
+    #[test]
+    fn a_computer_is_named_in_its_own_colour() {
+        let agents: Vec<_> = (1..=4).map(|n| agent(n, "claude", AgentState::Idle)).collect();
+        let all = booth_fleet(&agents);
+        let sys = SysDto::default();
+        let ms = machines(&sys, &all);
+        let spaces = booth_spaces(&all);
+        let theme = Theme::default();
+        let name = |sel: usize| {
+            let view = View {
+                page: Page::Booth,
+                focus: Focus::AllAgents,
+                booth_sel: sel,
+                ..Default::default()
+            };
+            let mut b = buf(160, 40);
+            let scene = Scene { machines: &ms, spaces: &spaces, ..scene(&[], None, &sys, &all) };
+            draw(&mut b, 160, 40, &scene, &view, &theme);
+            let area = booth_columns_of(160, &page_geom(160, 40, &view), &view).fleet_rows;
+            let (x, _) = fleet_machine_name_span(area, 1);
+            let cell = b.cell((x, area.y)).unwrap();
+            (cell.symbol().to_string(), cell.fg, cell.bg)
+        };
+        let first = ms[0].label[..1].to_string();
+        assert_eq!(name(1), (first.clone(), theme.machine, theme.machine_band));
+        assert_eq!(name(0), (first, theme.machine, theme.row_bg(true)), "the cursor's ground wins");
+
+        let compute = |live: bool| {
+            let m = MachineRow { label: "gpu-box", sys: &sys, agents: 3, live };
+            let view = View::default();
+            let read = machine_read(&sys, &view.disks);
+            let mut b = buf(34, 1);
+            draw_compute_summary(&mut b, LRect::new(0, 0, 34, 1), 0, &m, &read, &view, &theme);
+            b.cell((2, 0)).unwrap().fg
+        };
+        assert_eq!(compute(true), theme.machine);
+        assert_eq!(compute(false), theme.faint, "away still looks away");
     }
 
     /// An agent's own spinner is not drawn on the rail, and its name scrolls

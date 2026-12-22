@@ -103,6 +103,10 @@ roles!(
     attention,
     /// `WAIT`, `FAIL(n)`, deletions.
     danger,
+    /// A computer's name in BOOTH: the fleet and COMPUTE.
+    machine,
+    /// The faint band behind a computer's row in BOOTH's fleet.
+    machine_band,
     /// A project's name, wherever one is listed.
     project,
     /// The faint band behind a project's row in BOOTH's fleet.
@@ -170,6 +174,8 @@ pub const BLUEPRINT_DARK: Palette = Palette {
     ok: rgb(0x9e, 0xce, 0x6a),
     attention: rgb(0xe0, 0xaf, 0x68),
     danger: rgb(0xf7, 0x76, 0x8e),
+    machine: rgb(0xff, 0x9e, 0x64),
+    machine_band: rgb(0x2b, 0x25, 0x29),
     project: rgb(0x4f, 0xd6, 0xbe),
     project_band: rgb(0x1d, 0x2a, 0x35),
     worktree: rgb(0xbb, 0x9a, 0xf7),
@@ -197,6 +203,8 @@ pub const BLUEPRINT_LIGHT: Palette = Palette {
     ok: rgb(0x4a, 0x7c, 0x2a),
     attention: rgb(0x9c, 0x64, 0x07),
     danger: rgb(0xb3, 0x26, 0x1e),
+    machine: rgb(0xb8, 0x50, 0x0a),
+    machine_band: rgb(0xf0, 0xe3, 0xdc),
     project: rgb(0x00, 0x80, 0x6b),
     project_band: rgb(0xd9, 0xe9, 0xe8),
     worktree: rgb(0x7c, 0x3a, 0xed),
@@ -224,6 +232,8 @@ pub const TOKYONIGHT: Palette = Palette {
     ok: rgb(0x9e, 0xce, 0x6a),
     attention: rgb(0xe0, 0xaf, 0x68),
     danger: rgb(0xf7, 0x76, 0x8e),
+    machine: rgb(0xff, 0x9e, 0x64),
+    machine_band: rgb(0x2f, 0x26, 0x2b),
     project: rgb(0x4f, 0xd6, 0xbe),
     project_band: rgb(0x1f, 0x2a, 0x37),
     worktree: rgb(0xbb, 0x9a, 0xf7),
@@ -253,6 +263,8 @@ pub const CATPPUCCIN_MOCHA: Palette = Palette {
     ok: rgb(0xa6, 0xe3, 0xa1),
     attention: rgb(0xf9, 0xe2, 0xaf),
     danger: rgb(0xf3, 0x8b, 0xa8),
+    machine: rgb(0xfa, 0xb3, 0x87),
+    machine_band: rgb(0x34, 0x29, 0x2f),
     project: rgb(0x94, 0xe2, 0xd5),
     project_band: rgb(0x25, 0x30, 0x3c),
     worktree: rgb(0xcb, 0xa6, 0xf7),
@@ -281,6 +293,8 @@ pub const GRUVBOX_DARK: Palette = Palette {
     ok: rgb(0xb8, 0xbb, 0x26),
     attention: rgb(0xfa, 0xbd, 0x2f),
     danger: rgb(0xfb, 0x49, 0x34),
+    machine: rgb(0xfe, 0x80, 0x19),
+    machine_band: rgb(0x3a, 0x2f, 0x26),
     project: rgb(0x5f, 0xb3, 0xa1),
     project_band: rgb(0x2e, 0x38, 0x35),
     worktree: rgb(0xd3, 0x86, 0x9b),
@@ -314,6 +328,8 @@ pub const NORD: Palette = Palette {
     ok: rgb(0xa3, 0xbe, 0x8c),
     attention: rgb(0xeb, 0xcb, 0x8b),
     danger: rgb(0xbf, 0x61, 0x6a),
+    machine: rgb(0xd0, 0x87, 0x70),
+    machine_band: rgb(0x40, 0x3c, 0x44),
     project: rgb(0x8f, 0xbc, 0xbb),
     project_band: rgb(0x36, 0x42, 0x50),
     worktree: rgb(0xb4, 0x8e, 0xad),
@@ -345,6 +361,8 @@ pub const SOLARIZED_LIGHT: Palette = Palette {
     ok: rgb(0x85, 0x99, 0x00),
     attention: rgb(0xb5, 0x89, 0x00),
     danger: rgb(0xdc, 0x32, 0x2f),
+    machine: rgb(0xcb, 0x4b, 0x16),
+    machine_band: rgb(0xf8, 0xe6, 0xcf),
     project: rgb(0x0f, 0x7a, 0x6c),
     project_band: rgb(0xe8, 0xef, 0xdc),
     worktree: rgb(0x6c, 0x71, 0xc4),
@@ -372,6 +390,8 @@ pub const TERMINAL: Palette = Palette {
     ok: ThemeColor::Ansi(2),
     attention: ThemeColor::Ansi(3),
     danger: ThemeColor::Ansi(1),
+    machine: ThemeColor::Ansi(11),
+    machine_band: ThemeColor::Default,
     project: ThemeColor::Ansi(14),
     project_band: ThemeColor::Default,
     worktree: ThemeColor::Ansi(5),
@@ -889,5 +909,19 @@ mod tests {
         assert_eq!(palette.rule, ThemeColor::Rgb(0x10, 0x10, 0x10));
         assert_eq!(palette.accent, ThemeColor::Ansi(5));
         assert_eq!(palette.ink, BLUEPRINT_DARK.ink, "untouched roles keep the theme");
+    }
+
+    /// The three layers of BOOTH's fleet are told apart by colour, so no
+    /// built-in may give two of them the same one, nor one that means a state.
+    #[test]
+    fn computers_projects_and_worktrees_never_share_a_colour() {
+        for name in BUILTINS {
+            let p = builtin(name).unwrap();
+            let layers = [p.machine, p.project, p.worktree];
+            for (i, a) in layers.iter().enumerate() {
+                assert!(!layers[i + 1..].contains(a), "{name}: two layers share {a:?}");
+                assert!(![p.ink, p.attention, p.danger].contains(a), "{name}: {a:?} is taken");
+            }
+        }
     }
 }

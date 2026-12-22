@@ -72,6 +72,7 @@ terminal palette by design.
 | `ok` | `ok`, staged files, diff additions, low system load |
 | `attention` | Working, modified files, badges, mid system load |
 | `danger` | `WAIT`, `FAIL(n)`, untracked files, diff deletions, high load |
+| `machine` / `machine_band` | A computer's name in BOOTH, and the band behind its row in the fleet |
 | `project` / `project_band` | A project's name in BOOTH, and the band behind its row |
 | `worktree` | A worktree's name in BOOTH, and the tag on an agent moved between worktrees |
 | `status_bg` / `status_fg` | Footer background and text |

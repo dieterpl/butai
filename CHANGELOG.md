@@ -93,6 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **1.6.0-dev.10: computers have a colour of their own in BOOTH.** A computer's
+  name is orange on a faint band in the fleet, above teal projects and purple
+  worktrees, and orange in COMPUTE unless the computer is away. Every built-in
+  theme has its own shade; the new theme roles are `machine` and `machine_band`.
 - **1.6.0-dev.9: one tab per project, and its worktrees on the project page.**
   The tab bar no longer has a tab for every worktree: a project's worktrees share
   one, called by the project, and its `!` speaks for all of them. Pressing it goes

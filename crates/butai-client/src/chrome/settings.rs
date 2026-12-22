@@ -1178,7 +1178,7 @@ const SWATCH_W: u16 = 17;
 /// Named here rather than inline so the count is one number: the grid wraps to
 /// the width it is given, which is the whole reason this can sit under a row
 /// instead of down a column of its own.
-fn roles(theme: &Theme) -> [(&'static str, ratatui::style::Color); 18] {
+fn roles(theme: &Theme) -> [(&'static str, ratatui::style::Color); 20] {
     [
         ("ground", theme.ground),
         ("surface", theme.surface),
@@ -1193,6 +1193,8 @@ fn roles(theme: &Theme) -> [(&'static str, ratatui::style::Color); 18] {
         ("ok", theme.ok),
         ("attention", theme.attention),
         ("danger", theme.danger),
+        ("machine", theme.machine),
+        ("machine_band", theme.machine_band),
         ("project", theme.project),
         ("project_band", theme.project_band),
         ("worktree", theme.worktree),
