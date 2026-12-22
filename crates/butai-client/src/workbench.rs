@@ -362,6 +362,82 @@ fn tab_index(daemons: &[Daemon], hosts: &[Option<String>]) -> Vec<(usize, usize)
     out
 }
 
+/// Two workspaces are worktrees of one repository.
+fn same_project(
+    daemons: &[Daemon],
+    a: Option<(usize, SessionId)>,
+    b: Option<(usize, SessionId)>,
+) -> bool {
+    let key = |at: Option<(usize, SessionId)>| {
+        let (d, id) = at?;
+        let tab = daemons.get(d)?.state.tabs.iter().find(|t| t.id == id)?;
+        Some((d, &tab.checkout.as_ref()?.key))
+    };
+    key(a).is_some() && key(a) == key(b)
+}
+
+/// Where a workspace is in the flattened tab list.
+fn tab_of(
+    daemons: &[Daemon],
+    hosts: &[Option<String>],
+    daemon: usize,
+    id: SessionId,
+) -> Option<usize> {
+    tab_index(daemons, hosts)
+        .iter()
+        .position(|&(d, t)| d == daemon && daemons[d].state.tabs[t].id == id)
+}
+
+/// The workspace the tab bar is on, by what it is rather than where it stands.
+struct TabAnchor {
+    tab: usize,
+    host: Option<String>,
+    id: SessionId,
+    key: Option<String>,
+}
+
+/// Keep the tab bar on the workspace it was on when the list changes under it.
+///
+/// A tab is an index, so one closing to its left would otherwise hand you
+/// somebody else's project. When yours is the one that went you get another
+/// worktree of its project, and the tab before it when there is none.
+fn hold_tab(
+    daemons: &[Daemon],
+    hosts: &[Option<String>],
+    view: &mut View,
+    anchor: &mut Option<TabAnchor>,
+) {
+    let key =
+        |w: &butai_protocol::api::WorkspaceSummary| w.checkout.as_ref().map(|c| c.key.clone());
+    let index = tab_index(daemons, hosts);
+    let at = |i: usize| index.get(i).map(|&(d, t)| (d, &daemons[d].state.tabs[t]));
+    if let Some(a) = anchor.as_ref().filter(|a| a.tab == view.tab) {
+        let same = |i: usize| at(i).is_some_and(|(d, w)| hosts[d] == a.host && w.id == a.id);
+        if !same(view.tab) && !index.is_empty() {
+            let kin = |i: &usize| {
+                at(*i)
+                    .is_some_and(|(d, w)| hosts[d] == a.host && a.key.is_some() && key(w) == a.key)
+            };
+            let main = |i: &usize| {
+                at(*i).is_some_and(|(_, w)| w.checkout.as_ref().is_some_and(|c| !c.is_main))
+            };
+            let moved = (0..index.len()).find(|&i| same(i));
+            view.tab = moved
+                .or_else(|| (0..index.len()).filter(kin).min_by_key(main))
+                .unwrap_or_else(|| view.tab.saturating_sub(1));
+            if moved.is_none() {
+                reset_sel(view);
+            }
+        }
+    }
+    *anchor = at(view.tab).map(|(d, w)| TabAnchor {
+        tab: view.tab,
+        host: hosts[d].clone(),
+        id: w.id,
+        key: key(w),
+    });
+}
+
 /// Run the client-rendered workbench until it detaches, or until somebody
 /// accepts an update.
 ///
@@ -739,10 +815,12 @@ pub async fn run(
     // The chat BOOTH's cursor is on, so a fleet that re-sorts under it does not
     // hand the stage to another one. See [`hold_booth_cursor`].
     let mut booth_anchor: Option<chrome::FleetAnchor> = None;
+    let mut tab_anchor: Option<TabAnchor> = None;
 
     let reason = loop {
         // First, so everything below — the new-agent follow, the tab bar, the
         // paint — reads the cursor on the chat it was on, not on its old row.
+        hold_tab(&daemons, &hosts, &mut view, &mut tab_anchor);
         let was = view.booth_sel;
         if hold_booth_cursor(&daemons, &hosts, &mut view, &mut booth_anchor) {
             dirty = true;
@@ -752,8 +830,14 @@ pub async fn run(
             }
         }
         if let Some((daemon, ws, until)) = tree_wanted {
-            if Instant::now() > until || view.page != Page::Booth {
+            if Instant::now() > until {
                 tree_wanted = None;
+            } else if view.page != Page::Booth {
+                if let Some(tab) = tab_of(&daemons, &hosts, daemon, ws) {
+                    enter_tree(&mut view, tab);
+                    tree_wanted = None;
+                    dirty = true;
+                }
             } else if show_fleet_space(&daemons, &hosts, &mut view, daemon, ws) {
                 tree_wanted = None;
                 dirty = true;
@@ -781,7 +865,11 @@ pub async fn run(
         // second block still has its own work to do on the same change.
         if now_showing != showing {
             showing_key = active_view_key(&daemons, &hosts, &view);
-            restore_view(&views, showing_key.as_deref(), &mut view);
+            // Between worktrees of one project the page stays: it is the same
+            // page about another checkout.
+            if !same_project(&daemons, showing, now_showing) {
+                restore_view(&views, showing_key.as_deref(), &mut view);
+            }
         }
         if view.page != showed_page {
             // Leaving SETTINGS with a theme list open would strand the preview:
@@ -988,6 +1076,7 @@ pub async fn run(
             // actually on screen.
             sync_gauges(&mut view, &daemons, &hosts);
             sync_fleet_first(&mut view, &daemons, &hosts, cols, rows);
+            sync_rail_trees(&mut view, &daemons, &hosts);
             sync_rail_cursor(&mut view, &daemons, &hosts);
             sync_tab_order(&mut view, &daemons, &hosts);
             (screen_links, last_frame) = paint(
@@ -1234,6 +1323,16 @@ pub async fn run(
                         // to type into another agent keeps their keyboard.
                         let waiting =
                             view.page == Page::Booth && view.focus == Focus::AllAgents;
+                        // From a project's rail, the new worktree is where the
+                        // page goes, and its agent is what is on the stage there.
+                        let on_rail = view.page != Page::Booth && view.focus == Focus::Agents;
+                        if on_rail {
+                            tree_wanted = Some((
+                                ready.daemon,
+                                ready.ws,
+                                Instant::now() + NEW_AGENT_GRACE,
+                            ));
+                        }
                         if let Some(name) = ready.agent {
                             // The spawn is the loop's, so the cursor follows it
                             // by the route every other new agent takes.
@@ -1557,6 +1656,7 @@ pub async fn run(
                         dirty = true;
                     }
                     Flow::PickAgent => {
+                        spawn_under_cursor(&daemons, &hosts, &mut view);
                         match agent_picker(&daemons, &hosts, &view, pinned.as_deref()).await {
                             Ok(overlay) => view.overlay = Some(overlay),
                             Err(e) => view.flash = Some(format!("agents: {e:#}")),
@@ -1574,6 +1674,7 @@ pub async fn run(
                     // the picker, which is what makes `a` one key rather than
                     // one key whose meaning you have to remember.
                     Flow::NewAgent => {
+                        spawn_under_cursor(&daemons, &hosts, &mut view);
                         match pinned.clone() {
                             Some(name) => {
                                 match spawn_agent(&daemons, &hosts, &view, &name).await {
@@ -1924,7 +2025,7 @@ pub async fn run(
                     Flow::AskCloseWorkspace => {
                         let d = active_daemon(&daemons, &hosts, &view);
                         if let Some(ws) = active_workspace(&daemons, &hosts, &view) {
-                            view.overlay = Some(close_workspace_confirm(d, ws.id, &ws.name));
+                            view.overlay = Some(close_workspace_confirm(d, ws.id, &close_name(&view, ws)));
                         }
                         dirty = true;
                     }
@@ -1934,6 +2035,20 @@ pub async fn run(
                     }
                     // The same thing Enter does on the focused rail, reached by
                     // clicking the row that was already selected.
+                    Flow::StageSelected if rail_tree(&daemons, &hosts, &view).is_some() => {
+                        match rail_tree(&daemons, &hosts, &view) {
+                            Some(RailTreeAt::Tree(daemon, id)) => {
+                                if let Some(tab) = tab_of(&daemons, &hosts, daemon, id) {
+                                    enter_tree(&mut view, tab);
+                                }
+                            }
+                            _ => match worktree_window(&daemons, &hosts, &view).await {
+                                Ok(w) => view.overlay = Some(w),
+                                Err(e) => view.flash = Some(format!("{e:#}")),
+                            },
+                        }
+                        dirty = true;
+                    }
                     Flow::StageSelected => {
                         // No call: which pane this client looks at is this
                         // client's business, and the next repaint re-points the
@@ -2156,14 +2271,10 @@ pub async fn run(
                     Flow::MoveTab(d, from, to) => {
                         // The selected tab follows the one that moved, so a
                         // drag does not leave the page on a neighbour.
-                        let order = tab_index(&daemons, &hosts);
-                        let flat = |t: usize| order.iter().position(|&(od, ot)| od == d && ot == t);
-                        let selected_moved = flat(from) == Some(view.tab);
+                        let on = active_ws_key(&daemons, &hosts, &view);
                         daemons[d].state.move_tab(from, to);
-                        if selected_moved {
-                            if let Some(at) = flat(to) {
-                                view.tab = at;
-                            }
+                        if let Some(at) = on.and_then(|(d, id)| tab_of(&daemons, &hosts, d, id)) {
+                            view.tab = at;
                         }
                         dirty = true;
                     }
@@ -2298,7 +2409,8 @@ pub async fn run(
                         // — so it asks, in the same box and the same words.
                         let space = (view.page == Page::Booth)
                             .then(|| booth_cursor(&daemons, &hosts, &view))
-                            .filter(|c| !matches!(c, BoothCursor::Agent { .. }));
+                            .filter(|c| !matches!(c, BoothCursor::Agent { .. }))
+                            .or_else(|| rail_tree_cursor(&daemons, &hosts, &view));
                         match space {
                             Some(at) => ask_close_fleet(&mut view, at),
                             None => match selected_route(&daemons, &hosts, &view) {
@@ -2315,7 +2427,7 @@ pub async fn run(
                     Flow::FoldSelected => {
                         if let Some(ws) = active_workspace(&daemons, &hosts, &view) {
                             let (id, rows) = (ws.id, rail_rows(ws, &view));
-                            match rows.get(view.agent_sel) {
+                            match rows.get(view.agent_sel).and_then(|r| r.agent()) {
                                 Some(r) if r.family > 0 => {
                                     let key = (id, ws.agents[r.idx].pane);
                                     if !view.agent_folds.remove(&key) {
@@ -2688,16 +2800,16 @@ pub async fn run(
                     }
                     Flow::CloseWorkspace { daemon, workspace } => {
                         let d = daemon.min(daemons.len().saturating_sub(1));
-                        if let Err(e) =
-                            daemons[d].api.delete(&format!("/v1/workspaces/{workspace}")).await
+                        match daemons[d]
+                            .api
+                            .delete(&format!("/v1/workspaces/{workspace}"))
+                            .await
                         {
-                            view.flash = Some(format!("close: {e:#}"));
+                            // Now rather than on the push that will say so, which
+                            // would paint a frame of it first.
+                            Ok(_) => daemons[d].state.tabs.retain(|t| t.id != workspace),
+                            Err(e) => view.flash = Some(format!("close: {e:#}")),
                         }
-                        // The tab that was under the cursor has gone; the tab
-                        // list shrinks on the next push, so step back now
-                        // rather than paint one frame past the end.
-                        view.tab = view.tab.saturating_sub(1);
-                        reset_sel(&mut view);
                         dirty = true;
                     }
                     Flow::Pick { target, value } => {
@@ -3523,6 +3635,15 @@ fn page_tree<'a>(page: Page, files: &'a mut Files, docs: &'a mut Files) -> &'a m
         docs
     } else {
         files
+    }
+}
+
+/// What closing a workspace calls it. With several worktrees of its project
+/// open it says which one, since the tab names only the project.
+fn close_name(view: &View, ws: &WorkspaceDetail) -> String {
+    match view.rail_trees.iter().find(|t| t.id == ws.id) {
+        Some(t) => format!("{} ({})", ws.name, t.name),
+        None => ws.name.clone(),
     }
 }
 
@@ -6331,8 +6452,99 @@ fn family(agents: &[butai_protocol::api::AgentDto], pane: PaneId) -> Vec<PaneId>
 }
 
 /// The AGENTS rail's rows for `ws`, as the drawing lays them out.
-fn rail_rows(ws: &WorkspaceDetail, view: &View) -> Vec<chrome::RailAgent> {
-    chrome::rail_agents(&ws.agents, ws.id, &view.agent_folds)
+fn rail_rows(ws: &WorkspaceDetail, view: &View) -> Vec<chrome::RailRow> {
+    chrome::rail_list(&ws.agents, ws.id, view)
+}
+
+/// A row of the AGENTS rail that is not an agent.
+enum RailTreeAt {
+    Tree(usize, SessionId),
+    Closed,
+}
+
+/// The worktree row under the AGENTS rail's cursor.
+fn rail_tree(daemons: &[Daemon], hosts: &[Option<String>], view: &View) -> Option<RailTreeAt> {
+    if view.page == Page::Booth || view.focus != Focus::Agents {
+        return None;
+    }
+    let ws = active_workspace(daemons, hosts, view)?;
+    match rail_rows(ws, view).get(view.agent_sel)? {
+        chrome::RailRow::Tree(i) => {
+            let id = view.rail_trees.get(*i)?.id;
+            Some(RailTreeAt::Tree(active_daemon(daemons, hosts, view), id))
+        }
+        chrome::RailRow::Closed => Some(RailTreeAt::Closed),
+        chrome::RailRow::Agent(_) => None,
+    }
+}
+
+/// The same row as BOOTH's cursor would name it, so closing a worktree from the
+/// rail is the act it is there.
+fn rail_tree_cursor(
+    daemons: &[Daemon],
+    hosts: &[Option<String>],
+    view: &View,
+) -> Option<BoothCursor> {
+    let (daemon, id) = match rail_tree(daemons, hosts, view)? {
+        RailTreeAt::Tree(daemon, id) => (daemon, id),
+        RailTreeAt::Closed => {
+            return Some(BoothCursor::Closed { machine: String::new(), key: String::new() })
+        }
+    };
+    let all = all_agent_rows(daemons, hosts);
+    let machines = machine_rows(daemons, hosts, &all);
+    let spaces = fleet_spaces(daemons, &all, None);
+    let space = spaces.iter().find(|s| s.daemon == daemon && s.id == id)?;
+    Some(BoothCursor::Space {
+        tree: tree_place(daemons, &spaces, space),
+        name: space.name.to_string(),
+        machine: machines.get(daemon).map_or("", |m| m.label).to_string(),
+        tab: space.tab,
+        id,
+        daemon,
+        preferred: None,
+    })
+}
+
+/// Go to another worktree of the project on screen: same page, same rail.
+fn enter_tree(view: &mut View, tab: usize) {
+    if view.tab != tab {
+        view.tab = tab;
+        reset_sel(view);
+    }
+    view.focus = Focus::Agents;
+}
+
+/// Starting an agent with the cursor on another worktree means in that one.
+fn spawn_under_cursor(daemons: &[Daemon], hosts: &[Option<String>], view: &mut View) {
+    if let Some(RailTreeAt::Tree(daemon, id)) = rail_tree(daemons, hosts, view) {
+        if let Some(tab) = tab_of(daemons, hosts, daemon, id) {
+            enter_tree(view, tab);
+        }
+    }
+}
+
+/// Keeps the rail's worktrees in step with the project on screen, and the
+/// cursor on the row it was on when worktrees come and go above it. Arriving at
+/// a workspace puts it on that workspace's own row, which
+/// [`sync_rail_cursor`] then moves to the agent on the stage.
+fn sync_rail_trees(view: &mut View, daemons: &[Daemon], hosts: &[Option<String>]) {
+    let Some((daemon, id)) = active_ws_key(daemons, hosts, view) else { return };
+    let all = all_agent_rows(daemons, hosts);
+    let machines = machine_rows(daemons, hosts, &all);
+    let spaces = fleet_spaces(daemons, &all, None);
+    (view.rail_trees, view.rail_closed) =
+        chrome::rail_trees(&spaces, &machines, &view.arrange, daemon, id);
+    let above = view.rail_trees.iter().position(|t| t.id == id).map_or(0, |i| i + 1);
+    match view.rail_at {
+        Some((was, before)) if was == id => {
+            if view.agent_sel >= before {
+                view.agent_sel = view.agent_sel - before + above;
+            }
+        }
+        _ => view.agent_sel = above.saturating_sub(1),
+    }
+    view.rail_at = Some((id, above));
 }
 
 /// POST one git route on the active workspace.
@@ -7230,6 +7442,8 @@ fn handle_rail_key(k: event::KeyEvent, focus: Focus, rows: usize, pinned: bool) 
         crate::verbs::VerbId::Kill if rows > 0 => Flow::KillSelected,
         crate::verbs::VerbId::Fork if rows > 0 => Flow::ForkSelected,
         crate::verbs::VerbId::Fold if rows > 0 => Flow::FoldSelected,
+        crate::verbs::VerbId::Worktrees => Flow::FleetWorktrees,
+        crate::verbs::VerbId::MoveAgent if rows > 0 => Flow::MoveFleetAgent,
         // `m` is in the table so that it is bound, documented and out of the
         // other verbs' way — but the menu names the pane the cursor is on, and
         // that needs the workspace, which this function does not take. The loop
@@ -8843,7 +9057,7 @@ fn run_click(
         // rather than a flash message and an armed flag nothing on screen names.
         Target::CloseTab => {
             let Some(ws) = ws else { return Flow::Continue };
-            view.overlay = Some(close_workspace_confirm(here, ws.id, &ws.name));
+            view.overlay = Some(close_workspace_confirm(here, ws.id, &close_name(view, ws)));
             Flow::Continue
         }
         // Clicking the space you are already on goes back to the agents page, so
@@ -8924,7 +9138,12 @@ fn run_click(
             let again = view.focus == focus && selection(view, focus) == row;
             view.focus = focus;
             set_selection(view, focus, row);
-            if again {
+            // A worktree is somewhere to go, so one press on it goes there.
+            let tree = focus == Focus::Agents
+                && ws.is_some_and(|w| {
+                    rail_rows(w, view).get(row).is_some_and(|r| r.agent().is_none())
+                });
+            if again || tree {
                 return stage_selected(focus, view.page);
             }
             Flow::Continue
@@ -9042,7 +9261,7 @@ fn menu_for(
     daemons: &[Daemon],
     hosts: &[Option<String>],
     here: usize,
-    folds: &std::collections::BTreeSet<(SessionId, PaneId)>,
+    view: &View,
 ) -> Option<Overlay> {
     use chrome::MenuTarget;
     let ws = ws?;
@@ -9050,9 +9269,17 @@ fn menu_for(
         // A chat's menu is the same one BOOTH opens on it: its role and labels,
         // then the close rows the rail used to offer on their own.
         hit::Target::Rail(Focus::Agents, row) => {
+            let agent = match rail_rows(ws, view).get(row)? {
+                chrome::RailRow::Agent(r) => ws.agents.get(r.idx)?,
+                chrome::RailRow::Tree(i) => {
+                    let id = view.rail_trees.get(*i)?.id;
+                    let tab = tab_of(daemons, hosts, here, id)?;
+                    let place = daemons.get(here)?.state.tabs.iter().find(|t| t.id == id)?;
+                    return Some(tab_menu(MenuTarget::Tab(tab), place.checkout.as_ref()));
+                }
+                chrome::RailRow::Closed => return None,
+            };
             let all = all_agent_rows(daemons, hosts);
-            let agent =
-                ws.agents.get(chrome::rail_agents(&ws.agents, ws.id, folds).get(row)?.idx)?;
             return Some(tag_menu(here, ws.id, agent, &all));
         }
         hit::Target::Rail(Focus::Processes, row) => {
@@ -9062,10 +9289,13 @@ fn menu_for(
             // A tab on another machine offers the host's action, not the
             // workspace's: closing someone else's project from here is not ours
             // to do, and dropping the link is.
-            let (d, _) = *tab_index(daemons, hosts).get(i)?;
+            let (d, t) = *tab_index(daemons, hosts).get(i)?;
             match hosts.get(d).and_then(|h| h.as_ref()) {
                 Some(_) => MenuTarget::RemoteTab(i),
-                None => MenuTarget::Tab(i),
+                None => {
+                    let place = daemons[d].state.tabs[t].checkout.as_ref();
+                    return Some(tab_menu(MenuTarget::Tab(i), place));
+                }
             }
         }
         _ => return None,
@@ -9099,7 +9329,7 @@ fn fleet_menu(
             Some(tag_menu(at.daemon, at.workspace, agent.agent, all))
         }
         chrome::BoothRow::Space { space, .. } | chrome::BoothRow::Project { space, .. } => {
-            Some(menu_overlay(chrome::MenuTarget::Tab(space.tab)))
+            Some(tab_menu(chrome::MenuTarget::Tab(space.tab), space.checkout))
         }
         chrome::BoothRow::Machine { .. } | chrome::BoothRow::Closed { .. } => None,
     }
@@ -9271,6 +9501,17 @@ fn nudge_fleet(view: &mut View, daemons: &[Daemon], hosts: &[Option<String>], de
     if let Some(at) = rows.iter().position(|r| same_row(r, &row)) {
         view.booth_sel = at;
     }
+}
+
+/// A workspace's menu. For a worktree it says which: the chip and the project
+/// row it opens from name only the project, and closing one ends its agents.
+fn tab_menu(kind: chrome::MenuTarget, place: Option<&butai_protocol::api::CheckoutDto>) -> Overlay {
+    let mut menu = menu_overlay(kind);
+    if let (Overlay::List(l), Some(c)) = (&mut menu, place) {
+        let tree = chrome::worktrees::tree_name(c.branch.as_deref(), &c.head);
+        l.title = format!("WORKSPACE {} · {tree}", c.project);
+    }
+    menu
 }
 
 fn menu_overlay(kind: chrome::MenuTarget) -> Overlay {
@@ -10277,9 +10518,7 @@ fn route_input(
                     let here = active_daemon(daemons, hosts, view);
                     // Drawn where the button went down, which is what a context
                     // menu is: `m` opens the same one centred, having no pointer.
-                    if let Some(menu) =
-                        menu_for(target, ws, daemons, hosts, here, &view.agent_folds)
-                    {
+                    if let Some(menu) = menu_for(target, ws, daemons, hosts, here, view) {
                         view.overlay = Some(menu.at(m.column, m.row));
                     }
                 }
@@ -10958,8 +11197,7 @@ fn route_input(
                     }
                     let ws = active_workspace(daemons, hosts, view);
                     let here = active_daemon(daemons, hosts, view);
-                    if let Some(menu) =
-                        menu_for(menu_target(view), ws, daemons, hosts, here, &view.agent_folds)
+                    if let Some(menu) = menu_for(menu_target(view), ws, daemons, hosts, here, view)
                     {
                         view.overlay = Some(menu);
                     }
@@ -10978,7 +11216,8 @@ fn route_input(
                 (event::KeyCode::Char('X'), false) => {
                     let d = active_daemon(daemons, hosts, view);
                     if let Some(ws) = active_workspace(daemons, hosts, view) {
-                        view.overlay = Some(close_workspace_confirm(d, ws.id, &ws.name));
+                        view.overlay =
+                            Some(close_workspace_confirm(d, ws.id, &close_name(view, ws)));
                     }
                 }
                 (event::KeyCode::Tab, false) => {
@@ -11545,7 +11784,7 @@ fn sync_rail_cursor(view: &mut View, daemons: &[Daemon], hosts: &[Option<String>
 fn follow_stage(view: &mut View, ws: &WorkspaceDetail, pane: PaneId) {
     if let Some(row) = rail_rows(ws, view)
         .iter()
-        .position(|r| ws.agents.get(r.idx).is_some_and(|a| a.pane == pane))
+        .position(|r| r.agent().and_then(|r| ws.agents.get(r.idx)).is_some_and(|a| a.pane == pane))
     {
         view.agent_sel = row;
     } else if let Some(row) = ws.processes.iter().position(|p| p.pane == pane) {
@@ -11591,7 +11830,31 @@ fn sync_tab_order(view: &mut View, daemons: &[Daemon], hosts: &[Option<String>])
     {
         view.arrange.rank_needs(&spaces, &machines);
     }
-    view.tab_order = chrome::fleet_tab_order(&spaces, &machines, &view.arrange, tabs);
+    let order = chrome::fleet_tab_order(&spaces, &machines, &view.arrange, tabs);
+    let tree_of = |s: &chrome::SpaceRow<'_>| {
+        let machine = machines.get(s.daemon).map_or("", |m| m.label);
+        s.checkout.map(|c| crate::views::key(Some(machine), &c.key))
+    };
+    let on = (view.page != Page::Booth).then_some(view.tab);
+    if let Some(s) = spaces.iter().find(|s| Some(s.tab) == on) {
+        if let Some(key) = tree_of(s) {
+            view.last_tree.insert(key, s.cwd.to_string());
+        }
+    }
+    // Which worktree a project's chip takes you to: the one you are in, then
+    // one that is asking, since that is what the chip's `!` promised, then the
+    // one you were last in, then the main checkout.
+    let index = tab_index(daemons, hosts);
+    let asks = |s: &chrome::SpaceRow<'_>| {
+        index.get(s.tab).is_some_and(|&(d, t)| {
+            let w = &daemons[d].state.tabs[t];
+            w.waiting > 0 || w.questions > 0
+        })
+    };
+    (view.tab_order, view.tab_chip) = chrome::project_chips(&order, &spaces, |s| {
+        let last = tree_of(s).and_then(|k| view.last_tree.get(&k)).is_some_and(|c| c == s.cwd);
+        (Some(s.tab) != on, !asks(s), !last, s.checkout.is_some_and(|c| !c.is_main))
+    });
     view.booth_tab = (view.page == Page::Booth)
         .then(|| {
             let rows = chrome::booth_rows(&spaces, &machines, &view.folds, &view.arrange);
@@ -11825,8 +12088,9 @@ fn go_tab(view: &mut View, m: TabMove, count: usize) {
     // By where the chips sit, which is the fleet's order: `alt-3` is the
     // third chip on the bar and `alt->` the one to its right.
     let order = chrome::tab_order(view, count);
-    let at = order.iter().position(|&t| t == view.tab).unwrap_or(view.tab);
-    if let Some(to) = tab_target(m, at, count) {
+    let chip = chrome::chip_of(view, view.tab);
+    let at = order.iter().position(|&t| t == chip).unwrap_or(0);
+    if let Some(to) = tab_target(m, at, order.len()) {
         select_tab(view, order.get(to).copied().unwrap_or(to));
     }
 }
@@ -11888,7 +12152,7 @@ fn selected_pane(daemons: &[Daemon], hosts: &[Option<String>], view: &View) -> O
     match view.focus {
         Focus::Agents => rail_rows(ws, view)
             .get(view.agent_sel)
-            .and_then(|r| ws.agents.get(r.idx))
+            .and_then(|r| ws.agents.get(r.agent()?.idx))
             .map(|a| a.pane),
         Focus::Processes => ws.processes.get(view.proc_sel).map(|p| p.pane),
         Focus::AllAgents => {
@@ -12064,6 +12328,12 @@ fn fleet_workspace(
     hosts: &[Option<String>],
     view: &View,
 ) -> Option<(usize, SessionId)> {
+    if view.page != Page::Booth {
+        return match rail_tree(daemons, hosts, view) {
+            Some(RailTreeAt::Tree(daemon, id)) => Some((daemon, id)),
+            _ => active_ws_key(daemons, hosts, view),
+        };
+    }
     let all = all_agent_rows(daemons, hosts);
     let machines = machine_rows(daemons, hosts, &all);
     let spaces = fleet_spaces(daemons, &all, None);
@@ -12309,9 +12579,13 @@ fn move_agent_menu(
     view: &View,
 ) -> std::result::Result<Overlay, String> {
     let all = all_agent_rows(daemons, hosts);
-    let at = booth_selected_agent(daemons, hosts, view)
-        .and_then(|sel| fleet_route(&all, sel))
-        .ok_or("put the cursor on an agent to move it")?;
+    let at = match view.page {
+        Page::Booth => {
+            booth_selected_agent(daemons, hosts, view).and_then(|sel| fleet_route(&all, sel))
+        }
+        _ => selected_route(daemons, hosts, view),
+    };
+    let at = at.ok_or("put the cursor on an agent to move it")?;
     let spaces = fleet_spaces(daemons, &all, None);
     let here = spaces
         .iter()
@@ -12504,14 +12778,30 @@ fn tabs_of<'a>(daemons: &'a [Daemon], hosts: &'a [Option<String>]) -> Vec<chrome
     // Badge tabs by host only when more than one daemon is connected; with one,
     // every tab would carry the same word.
     let show_host = daemons.len() > 1;
-    tab_index(daemons, hosts)
-        .into_iter()
-        .map(|(d, t)| chrome::Tab {
-            summary: &daemons[d].state.tabs[t],
-            host: if show_host { hosts[d].as_deref() } else { None },
-            live: daemons[d].state.connected,
+    let index = tab_index(daemons, hosts);
+    let mut tabs: Vec<chrome::Tab<'a>> = index
+        .iter()
+        .map(|&(d, t)| {
+            let host = if show_host { hosts[d].as_deref() } else { None };
+            chrome::Tab::new(&daemons[d].state.tabs[t], host, daemons[d].state.connected)
         })
-        .collect()
+        .collect();
+    // A project's worktrees share a chip, so each speaks for all of them.
+    for i in 0..tabs.len() {
+        let Some(place) = tabs[i].summary.checkout.as_ref() else { continue };
+        let kin = index.iter().filter(|(d, _)| *d == index[i].0).map(|&(d, t)| {
+            let w: &'a butai_protocol::api::WorkspaceSummary = &daemons[d].state.tabs[t];
+            w
+        });
+        let kin: Vec<_> =
+            kin.filter(|w| w.checkout.as_ref().is_some_and(|c| c.key == place.key)).collect();
+        if kin.len() > 1 {
+            tabs[i].name = &place.project;
+            tabs[i].asks = kin.iter().any(|w| w.waiting > 0 || w.questions > 0);
+            tabs[i].unread = kin.iter().any(|w| w.unread > 0);
+        }
+    }
+    tabs
 }
 
 /// Keep [`View::gauges`] in step with the machine on screen.
@@ -13970,15 +14260,8 @@ mod tests {
         assert_eq!(rail_rows(&ws, &view).len(), 3);
         view.agent_folds.insert((ws.id, PaneId(10)));
         assert_eq!(rail_rows(&ws, &view).len(), 2, "the helper is folded away");
-        let folded = menu_for(
-            hit::Target::Rail(Focus::Agents, 1),
-            Some(&ws),
-            &[],
-            &[],
-            0,
-            &view.agent_folds,
-        )
-        .expect("a menu");
+        let folded = menu_for(hit::Target::Rail(Focus::Agents, 1), Some(&ws), &[], &[], 0, &view)
+            .expect("a menu");
         let Overlay::List(list) = &folded else { panic!("not a list") };
         let ListKind::Tags(tags) = &list.kind else { panic!("{:?}", list.kind) };
         assert_eq!(tags.pane, PaneId(11), "with the helper hidden, row 1 is the next agent");
@@ -18997,6 +19280,54 @@ Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
         assert_eq!(cfg.ui.booth_fleet, None, "zen wrote the widths too");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A tab is held by what it is, and a project's worktrees go together.
+    #[test]
+    fn a_tab_that_closes_leaves_you_in_your_project() {
+        let ws = |id: u64, tree: Option<&str>| {
+            let mut w: butai_protocol::api::WorkspaceSummary =
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "name": format!("w{id}"), "cwd": format!("/w{id}"),
+                    "agents": 0, "waiting": 0, "working": 0, "processes": 0, "changes": 0, "attached_clients": 0,
+                }))
+                .unwrap();
+            w.checkout = tree.map(|b| butai_protocol::api::CheckoutDto {
+                key: "/w1/.git".into(),
+                project: "w1".into(),
+                is_main: b == "main",
+                branch: Some(b.into()),
+                head: "d6f5858".into(),
+                ahead: 0,
+                closed: Vec::new(),
+            });
+            w
+        };
+        let mut d = Daemon::offline();
+        d.state.tabs = vec![ws(9, None), ws(1, Some("main")), ws(2, Some("fold")), ws(3, None)];
+        let (mut daemons, hosts) = (vec![d], vec![None]);
+        let mut view = View { tab: 2, ..Default::default() };
+        let mut anchor = None;
+        hold_tab(&daemons, &hosts, &mut view, &mut anchor);
+
+        // One to the left goes: the index moves, the workspace does not.
+        daemons[0].state.tabs.remove(0);
+        hold_tab(&daemons, &hosts, &mut view, &mut anchor);
+        assert_eq!(view.tab, 1);
+        // This one goes: the project's other worktree, not the tab beside it.
+        daemons[0].state.tabs.remove(1);
+        hold_tab(&daemons, &hosts, &mut view, &mut anchor);
+        assert_eq!(daemons[0].state.tabs[view.tab].id, SessionId(1));
+        // Choosing a tab is not fought.
+        view.tab = 1;
+        hold_tab(&daemons, &hosts, &mut view, &mut anchor);
+        assert_eq!(view.tab, 1);
+
+        // Dragging moves the whole project.
+        daemons[0].state.tabs = vec![ws(1, Some("main")), ws(3, None), ws(2, Some("fold"))];
+        daemons[0].state.move_tab(2, 1);
+        let ids: Vec<u64> = daemons[0].state.tabs.iter().map(|t| t.id.0).collect();
+        assert_eq!(ids, vec![3, 1, 2]);
     }
 
     /// Folds come back after a restart, on the same folder whatever number the

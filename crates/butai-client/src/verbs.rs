@@ -59,6 +59,10 @@ pub enum VerbId {
     /// Leave line-select without applying anything.
     Cancel,
     // Left rail — AGENTS and PROCESSES.
+    /// Find, open or create a worktree of this project.
+    Worktrees,
+    /// List the agent under another worktree of this project.
+    MoveAgent,
     /// Spawn the pinned agent, or ask which when nothing is pinned.
     NewAgent,
     /// Always ask, whatever is pinned.
@@ -627,6 +631,8 @@ pub fn agents_verbs(pinned: bool) -> &'static [Verb] {
         danger('x', "kill", VerbId::Kill),
         quiet('F', "fork", VerbId::Fork),
         quiet(' ', "fold", VerbId::Fold),
+        quiet('w', "worktree", VerbId::Worktrees),
+        quiet('M', "move", VerbId::MoveAgent),
         quiet('m', "menu", VerbId::Menu),
     ];
     // Unpinned, `a` opens the very chooser `A` would, so only one of them is
@@ -638,6 +644,8 @@ pub fn agents_verbs(pinned: bool) -> &'static [Verb] {
         danger('x', "kill", VerbId::Kill),
         quiet('F', "fork", VerbId::Fork),
         quiet(' ', "fold", VerbId::Fold),
+        quiet('w', "worktree", VerbId::Worktrees),
+        quiet('M', "move", VerbId::MoveAgent),
         quiet('m', "menu", VerbId::Menu),
     ];
     if pinned {

@@ -52,7 +52,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Widget;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tui_textarea::TextArea;
 use unicode_width::UnicodeWidthStr;
 
@@ -76,6 +76,33 @@ pub struct Tab<'a> {
     /// on behalf of a machine that is not there is the most expensive kind of
     /// stale: it sends you to a workspace to find out why.
     pub live: bool,
+    /// What the chip is called: the project. One chip stands for all of a
+    /// project's open worktrees, and which one you are in is the footer's to say.
+    pub name: &'a str,
+    /// Somebody in what this chip stands for is waiting for you.
+    pub asks: bool,
+    /// And somebody finished and has not been read.
+    pub unread: bool,
+}
+
+impl<'a> Tab<'a> {
+    /// A chip for one workspace. A worktree is called by its project unless it
+    /// was given a name of its own.
+    pub fn new(summary: &'a WorkspaceSummary, host: Option<&'a str>, live: bool) -> Self {
+        let folder = summary.cwd.trim_end_matches('/').rsplit('/').next();
+        let name = match &summary.checkout {
+            Some(c) if !c.is_main && folder == Some(summary.name.as_str()) => &c.project,
+            _ => &summary.name,
+        };
+        Tab {
+            summary,
+            host,
+            live,
+            name,
+            asks: summary.waiting > 0 || summary.questions > 0,
+            unread: summary.unread > 0,
+        }
+    }
 }
 
 /// One row of the ALL AGENTS panel: an agent, and where it lives.
@@ -3244,6 +3271,20 @@ pub struct View {
     /// Kept in step by the client before each frame; a list of the wrong length
     /// reads as the plain order (see [`tab_order`]).
     pub tab_order: Vec<usize>,
+    /// For every tab, the one in [`tab_order`](Self::tab_order) whose chip
+    /// stands for it. See [`project_chips`].
+    pub tab_chip: Vec<usize>,
+    /// The worktree each project was last looked at in, by machine and
+    /// repository: where its chip takes you back to.
+    pub last_tree: BTreeMap<String, String>,
+    /// The worktrees of the project on screen, when more than one is open, and
+    /// how many more are on disk. Kept in step before each frame; see
+    /// [`rail_trees`].
+    pub rail_trees: Vec<RailTree>,
+    pub rail_closed: usize,
+    /// The workspace the rail last listed, and how many rows were above its
+    /// agents: what keeps the cursor on its row when the list changes shape.
+    pub rail_at: Option<(SessionId, usize)>,
     /// The tab of the project under BOOTH's cursor. The tab bar scrolls to it
     /// and marks it while BOOTH is up, without leaving BOOTH.
     pub booth_tab: Option<usize>,
@@ -3389,6 +3430,11 @@ impl Default for View {
             agent_folds: BTreeSet::new(),
             arrange: Arrange::default(),
             tab_order: Vec::new(),
+            tab_chip: Vec::new(),
+            last_tree: BTreeMap::new(),
+            rail_trees: Vec::new(),
+            rail_closed: 0,
+            rail_at: None,
             booth_tab: None,
             fleet_clicks: crate::hit::FleetClicks::default(),
             key_scroll: crate::scroll::Momentum::default(),
@@ -4780,6 +4826,88 @@ pub fn rail_agents(
     out
 }
 
+/// A worktree of the project on screen, as the AGENTS rail lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RailTree {
+    pub id: SessionId,
+    pub name: String,
+    /// [`tree_note`]'s: files changed, commits not pushed.
+    pub note: String,
+    pub agents: usize,
+    pub asks: bool,
+    pub unread: bool,
+}
+
+/// A row of the AGENTS rail. The cursor counts these.
+#[derive(Debug, Clone, Copy)]
+pub enum RailRow {
+    /// A worktree, as an index into [`View::rail_trees`].
+    Tree(usize),
+    Agent(RailAgent),
+    /// Worktrees on disk that are not open.
+    Closed,
+}
+
+impl RailRow {
+    pub fn agent(&self) -> Option<&RailAgent> {
+        match self {
+            RailRow::Agent(a) => Some(a),
+            _ => None,
+        }
+    }
+}
+
+/// The AGENTS rail. One checkout open is the plain list of its agents; with
+/// more, the project's worktrees are listed as BOOTH lists them, and the one on
+/// screen is open with its agents under it.
+pub fn rail_list(agents: &[AgentDto], ws: SessionId, view: &View) -> Vec<RailRow> {
+    let rows = rail_agents(agents, ws, &view.agent_folds).into_iter().map(RailRow::Agent);
+    let Some(here) = view.rail_trees.iter().position(|t| t.id == ws) else {
+        return rows.collect();
+    };
+    let mut out: Vec<RailRow> = (0..=here).map(RailRow::Tree).collect();
+    out.extend(rows);
+    out.extend((here + 1..view.rail_trees.len()).map(RailRow::Tree));
+    if view.rail_closed > 0 {
+        out.push(RailRow::Closed);
+    }
+    out
+}
+
+/// The project a workspace is a worktree of, as the rail lists it: its open
+/// worktrees in the fleet's order, and how many more there are on disk. Empty
+/// while it is the only one open.
+pub fn rail_trees(
+    spaces: &[SpaceRow<'_>],
+    machines: &[MachineRow<'_>],
+    arrange: &Arrange,
+    daemon: usize,
+    ws: SessionId,
+) -> (Vec<RailTree>, usize) {
+    let rows = booth_rows(spaces, machines, &Folds::default(), arrange);
+    let Some(me) = spaces.iter().find(|s| s.daemon == daemon && s.id == ws) else {
+        return Default::default();
+    };
+    let kin = |s: &SpaceRow<'_>| s.daemon == daemon && repo_key(s) == repo_key(me);
+    let mut trees = Vec::new();
+    let mut closed = 0;
+    for r in &rows {
+        match r {
+            BoothRow::Space { space, tree: true, .. } if kin(space) => trees.push(RailTree {
+                id: space.id,
+                name: space.tree_name(),
+                note: tree_note(space),
+                agents: space.agents.len(),
+                asks: space.agents.iter().any(|a| a.agent.state == AgentState::Waiting),
+                unread: space.agents.iter().any(|a| a.agent.unread),
+            }),
+            BoothRow::Closed { space, count, .. } if kin(space) => closed = *count,
+            _ => {}
+        }
+    }
+    (trees, closed)
+}
+
 /// How much an agent needs you, in NEEDS YOU's order: a question, then an
 /// unread crash, then an unread finished turn, then one still working.
 fn urgency(a: &AgentDto) -> u8 {
@@ -4838,13 +4966,50 @@ pub fn fleet_tab_order(
     out
 }
 
+/// One chip per project: `order` with each project's worktrees folded into the
+/// chip where its first one was. Returns the chips, each as the tab a press on
+/// it goes to, and for every tab the chip that stands for it.
+///
+/// `rank` says which worktree that is, lowest first.
+pub fn project_chips<K: Ord>(
+    order: &[usize],
+    spaces: &[SpaceRow<'_>],
+    rank: impl Fn(&SpaceRow<'_>) -> K,
+) -> (Vec<usize>, Vec<usize>) {
+    let space = |t: usize| spaces.iter().find(|s| s.tab == t);
+    let project = |t: usize| space(t).and_then(|s| Some((s.daemon, &s.checkout?.key)));
+    let mut chips = Vec::new();
+    let mut of: Vec<usize> = (0..order.len()).collect();
+    for (p, &t) in order.iter().enumerate() {
+        let key = project(t);
+        let kin = |&&o: &&usize| o == t || (key.is_some() && project(o) == key);
+        if order[..p].iter().any(|o| kin(&o)) {
+            continue;
+        }
+        let members: Vec<usize> = order.iter().filter(kin).copied().collect();
+        let chip = members.iter().copied().min_by_key(|&m| space(m).map(&rank)).unwrap_or(t);
+        for m in members {
+            of[m] = chip;
+        }
+        chips.push(chip);
+    }
+    (chips, of)
+}
+
+/// The chip that stands for a tab: its own, or its project's.
+pub fn chip_of(view: &View, tab: usize) -> usize {
+    view.tab_chip.get(tab).copied().unwrap_or(tab)
+}
+
 /// The order the tab bar draws its chips in, as indices into the tab list.
 ///
-/// [`View::tab_order`] when it is a list of every tab, and the plain order
+/// [`View::tab_order`] when every tab has its chip in it, and the plain order
 /// otherwise — so a frame drawn before the client has filled it in, or one
 /// where a tab opened since, still draws every chip.
 pub fn tab_order(view: &View, tabs: usize) -> Vec<usize> {
-    let ok = view.tab_order.len() == tabs && (0..tabs).all(|t| view.tab_order.contains(&t));
+    let ok = (view.tab_chip.is_empty() || view.tab_chip.len() == tabs)
+        && view.tab_order.iter().all(|&t| t < tabs)
+        && (0..tabs).all(|t| view.tab_order.contains(&chip_of(view, t)));
     if ok {
         view.tab_order.clone()
     } else {
@@ -6434,14 +6599,13 @@ pub fn draw_diff_in(
 /// left a comment warning that the hit box drifts off the button when they
 /// disagree — which is a note about a bug waiting to happen, not a design.
 pub fn tab_label(i: usize, tab: &Tab<'_>, active: bool) -> String {
-    let s = tab.summary;
     // `!` when something inside wants you — the same signal the tab bar has
-    // always carried, now computed from the summary's counts.
-    let attention = s.waiting > 0 || s.questions > 0;
+    // always carried, for every worktree the chip stands for.
+    let attention = tab.asks;
     // A host badge only where it disambiguates. With one daemon connected every
     // tab would carry the same word, which is noise in the narrowest row.
     let host = tab.host.map(|h| format!("{h}:")).unwrap_or_default();
-    let name = format!("{}:{host}{}{}", i + 1, s.name, if attention { " !" } else { "" });
+    let name = format!("{}:{host}{}{}", i + 1, tab.name, if attention { " !" } else { "" });
     // A machine that is not answering takes one of the two padding columns as a
     // marker rather than growing the chip. Width is load-bearing here: chips
     // that changed size as machines came and went would slide the whole strip
@@ -6482,7 +6646,7 @@ pub fn tab_close_span(
     view: &View,
     daemons: usize,
 ) -> Option<(u16, u16)> {
-    let active = active_chip(view)?;
+    let active = chip_of(view, active_chip(view)?);
     let (start, end) = (*tab_strip(area, tabs, view, daemons).spans.get(active)?)?;
     let tab = tabs.get(active)?;
     let p = tab_order(view, tabs.len()).iter().position(|&t| t == active).unwrap_or(active);
@@ -6724,8 +6888,8 @@ pub struct TabStrip {
 /// asking in tab nine was invisible from tab two. Only machines we are hearing
 /// from, for the reason the chips' own `!` is.
 pub fn tab_arrow_runs(tabs: &[Tab<'_>], prev: bool) -> Vec<(String, Role)> {
-    let ask = tabs.iter().any(|t| t.live && (t.summary.waiting > 0 || t.summary.questions > 0));
-    let new = tabs.iter().any(|t| t.live && t.summary.unread > 0);
+    let ask = tabs.iter().any(|t| t.live && t.asks);
+    let new = tabs.iter().any(|t| t.live && t.unread);
     let marks: Vec<(String, Role)> =
         [ask.then(|| ("▲".to_string(), Role::Danger)), new.then(|| ("●".to_string(), Role::Info))]
             .into_iter()
@@ -6785,8 +6949,8 @@ pub fn tab_strip(area: &LRect, tabs: &[Tab<'_>], view: &View, daemons: usize) ->
         Page::Booth => view.booth_tab.unwrap_or(view.tab),
         _ => view.tab,
     };
-    let active = pos(anchor.min(tabs.len() - 1));
-    let bracketed = active_chip(view).map(|i| i.min(tabs.len() - 1));
+    let active = pos(chip_of(view, anchor.min(tabs.len() - 1)));
+    let bracketed = active_chip(view).map(|i| chip_of(view, i.min(tabs.len() - 1)));
     let widths: Vec<u16> = order
         .iter()
         .enumerate()
@@ -6798,7 +6962,7 @@ pub fn tab_strip(area: &LRect, tabs: &[Tab<'_>], view: &View, daemons: usize) ->
     // The arrows cost columns, so they exist only where they can earn them:
     // more than one workspace, not all of them fitting, and a strip wide enough
     // to still show a chip once they have taken their end of it.
-    let arrows = tabs.len() > 1 && total > strip_w as u32 && strip_w > ARROWS_W + MIN_CHIP;
+    let arrows = order.len() > 1 && total > strip_w as u32 && strip_w > ARROWS_W + MIN_CHIP;
     let usable = if arrows { strip_w - ARROWS_W } else { strip_w };
     // The chips start past `‹` when there are arrows: one arrow at each end,
     // so each points at the side its tabs are hidden on.
@@ -6831,7 +6995,7 @@ pub fn tab_strip(area: &LRect, tabs: &[Tab<'_>], view: &View, daemons: usize) ->
     if arrows {
         let px = x0 - (ARROW_W + 1);
         out.prev = first.checked_sub(1).map(|p| ((px, px + ARROW_W), order[p]));
-        out.next = (last + 1 < tabs.len()).then(|| ((bound - ARROW_W, bound), order[last + 1]));
+        out.next = (last + 1 < order.len()).then(|| ((bound - ARROW_W, bound), order[last + 1]));
     }
     out
 }
@@ -6977,8 +7141,7 @@ fn draw_tabbar(
         // Machines we are hearing from only, for the same reason the chips
         // below do it: BOOTH's marker is a promise that going there shows you
         // something that needs you now.
-        let attention =
-            tabs.iter().any(|t| t.live && (t.summary.waiting > 0 || t.summary.questions > 0));
+        let attention = tabs.iter().any(|t| t.live && t.asks);
         let (fg, bg) =
             if active { (theme.ground, theme.accent) } else { (theme.muted, theme.ground) };
         let fg = if attention && !active { theme.danger } else { fg };
@@ -7002,13 +7165,12 @@ fn draw_tabbar(
         let Some((x, end)) = *span else { continue };
         // Numbered by where it sits, so `alt-3` is the third chip you see.
         let p = order.iter().position(|&t| t == i).unwrap_or(i);
-        let s = tab.summary;
         // Only a machine we are hearing from gets to claim your attention. The
         // counts behind `!` are a snapshot taken when the link died, and a red
         // chip for a workspace on a shut laptop is a summons to somewhere you
         // cannot go.
-        let attention = tab.live && (s.waiting > 0 || s.questions > 0);
-        let active = active_chip(view) == Some(i);
+        let attention = tab.live && tab.asks;
+        let active = active_chip(view).map(|t| chip_of(view, t)) == Some(i);
         let (fg, bg) =
             if active { (theme.ground, theme.accent) } else { (theme.muted, theme.ground) };
         let fg = if attention && !active {
@@ -7020,7 +7182,7 @@ fn draw_tabbar(
         };
         // BOOTH's cursor is in this project: the chip says so in ink and keeps
         // its width, so marking it slides nothing.
-        let here = view.page == Page::Booth && view.booth_tab == Some(i);
+        let here = view.page == Page::Booth && view.booth_tab.map(|t| chip_of(view, t)) == Some(i);
         let (fg, bg) = if here { (theme.accent, theme.row_bg(true)) } else { (fg, bg) };
         // Clipped at the span's own end, not the bar's: the last chip on a full
         // strip stops where the arrows begin.
@@ -7175,9 +7337,25 @@ fn draw_left_rail(
     // section's height and every agent past it was unreachable — the cursor
     // walked onto rows that were never drawn, so `j` looked like it had stopped
     // working.
-    let tree = rail_agents(agents, ws.map_or(SessionId(0), |w| w.id), &view.agent_folds);
+    let tree = rail_list(agents, ws.map_or(SessionId(0), |w| w.id), view);
+    let all = rows;
+    // Under a worktree the agents sit one level in.
+    let nested = tree.iter().any(|r| matches!(r, RailRow::Tree(_)));
+    let rows = match nested {
+        true => LRect::new(all.x + 2, all.y, all.width.saturating_sub(2), all.height),
+        false => all,
+    };
     let first = rail_first(view.agent_sel, tree.len(), rows.height);
     for (i, r) in tree.iter().skip(first).take(rows.height as usize).enumerate() {
+        let r = match r {
+            RailRow::Agent(r) => r,
+            other => {
+                let cursor = first + i == view.agent_sel && view.focus == Focus::Agents;
+                let here = ws.map(|w| w.id);
+                scrolling |= draw_rail_tree(buf, all, i as u16, other, here, cursor, view, theme);
+                continue;
+            }
+        };
         let a = &agents[r.idx];
         // A folded row speaks for its whole family: the status is that of the
         // member that most needs you, the name and tags stay the parent's.
@@ -7301,6 +7479,68 @@ fn draw_left_rail(
     if geom.system_rows.height > 0 {
         draw_section_sep(buf, geom.left_box, geom.system_sep, " SYSTEM ", theme.rule, theme.ground);
         draw_system(buf, geom.system_rows, sys, &view.gauges, theme);
+    }
+    scrolling
+}
+
+/// A worktree's row on the AGENTS rail: `v` on the one you are in, `>` on the
+/// others, with what is in it at the right edge, and `▲` or `●` when somebody in
+/// there is asking or has finished.
+#[allow(clippy::too_many_arguments)]
+fn draw_rail_tree(
+    buf: &mut Buffer,
+    area: LRect,
+    line: u16,
+    row: &RailRow,
+    here: Option<SessionId>,
+    cursor: bool,
+    view: &View,
+    theme: &Theme,
+) -> bool {
+    let y = area.y + line;
+    let bg = theme.row_bg(cursor);
+    let RailRow::Tree(i) = row else {
+        let text = format!("{} more not open…", view.rail_closed);
+        let ink = theme.faint;
+        return draw_row(buf, area, y, cursor, false, "", &text, ink, "", ink, view.tick, theme);
+    };
+    let t = &view.rail_trees[*i];
+    let open = here == Some(t.id);
+    // Its agents are listed right below when it is open, and speak for
+    // themselves there.
+    let mark = match (open, t.asks, t.unread) {
+        (false, true, _) => Some(("▲", theme.danger)),
+        (false, false, true) => Some(("●", theme.info)),
+        _ => None,
+    };
+    let count = (!open && t.agents > 0).then(|| t.agents.to_string());
+    let words: Vec<String> =
+        [Some(t.note.clone()).filter(|n| !n.is_empty()), count].into_iter().flatten().collect();
+    let words = words.join(" ");
+    let mut right = words.clone();
+    if mark.is_some() {
+        right = format!("  {words}");
+    }
+    let ink = if t.note.starts_with(['±', '↑']) { theme.attention } else { theme.faint };
+    let scrolling = draw_row(
+        buf,
+        area,
+        y,
+        cursor,
+        false,
+        "",
+        &t.name,
+        theme.worktree,
+        &right,
+        ink,
+        view.tick,
+        theme,
+    );
+    let end = area.x + area.width;
+    put_str(buf, area.x, y, if open { "v" } else { ">" }, end, Pen::new(theme.faint, bg));
+    if let Some((glyph, fg)) = mark {
+        let x = end.saturating_sub(right.width() as u16);
+        put_str(buf, x, y, glyph, end, Pen { fg, bg, bold: true });
     }
     scrolling
 }
@@ -10619,8 +10859,7 @@ mod tests {
         assert_eq!(order[0], 1, "caliper is asking, so its chip comes first: {order:?}");
 
         let names = ["butai", "caliper", "notes", "diffusion"].map(ws_summary);
-        let tabs: Vec<Tab<'_>> =
-            names.iter().map(|s| Tab { summary: s, host: None, live: true }).collect();
+        let tabs: Vec<Tab<'_>> = names.iter().map(|s| Tab::new(s, None, true)).collect();
         let view = View { tab_order: order.clone(), ..Default::default() };
         let geom = Chrome::compute(160, 40, false, view.geom, system_h_wanted(&view.gauges));
         let strip = tab_strip(&geom.tabbar, &tabs, &view, 1);
@@ -10636,6 +10875,102 @@ mod tests {
         );
     }
 
+    /// The bar has one chip per project, called by the project, and it speaks
+    /// for every worktree behind it.
+    #[test]
+    fn the_tab_bar_has_one_chip_per_project() {
+        let sys = SysDto::default();
+        let mut sums = ["butai", "notes", "butai-fold", "tides"].map(ws_summary);
+        sums[0].checkout = Some(checkout("main", 0));
+        sums[2].checkout = Some(checkout("fold", 0));
+        sums[2].cwd = "/code/butai-fold".into();
+        sums[2].waiting = 1;
+        let spaces: Vec<SpaceRow<'_>> = sums
+            .iter()
+            .enumerate()
+            .map(|(tab, s)| SpaceRow {
+                name: &s.name,
+                cwd: &s.cwd,
+                id: SessionId(tab as u64 + 1),
+                daemon: 0,
+                agents: &[],
+                first: 0,
+                preferred: None,
+                tab,
+                checkout: s.checkout.as_ref(),
+                changes: 0,
+            })
+            .collect();
+        let ms = machines(&sys, &[]);
+        let order = fleet_tab_order(&spaces, &ms, &Arrange::default(), 4);
+        let (tab_order_, tab_chip) = project_chips(&order, &spaces, |s| s.tab != 2);
+        assert_eq!(tab_order_, vec![2, 1, 3], "the project stands where it was opened");
+        assert_eq!(tab_chip, vec![2, 1, 2, 3]);
+
+        // A worktree on its own still reads as its project.
+        let mut tabs: Vec<Tab<'_>> = sums.iter().map(|s| Tab::new(s, None, true)).collect();
+        assert_eq!(tabs[2].name, "butai");
+        tabs[2].asks = true;
+        let view = View { tab: 2, tab_order: tab_order_, tab_chip, ..Default::default() };
+        let mut b = buf(160, 40);
+        draw(&mut b, 160, 40, &scene(&tabs, None, &sys, &[]), &view, &Theme::default());
+        let bar = text_of(&b, 0);
+        assert!(bar.contains("[ 1:butai ! [x] ]") && bar.contains("2:notes"), "{bar}");
+        assert!(bar.contains("3:tides") && !bar.contains("fold"), "{bar}");
+        let geom = page_geom(160, 40, &view);
+        assert!(tab_close_span(&geom.tabbar, &tabs, &view, 1).is_some());
+        assert_eq!(tab_strip(&geom.tabbar, &tabs, &view, 1).spans[0], None);
+    }
+
+    /// A project with two worktrees open lists both on the AGENTS rail, the one
+    /// on screen open with its agents under it, and says who is asking in the
+    /// other. With one open the rail is what it always was.
+    #[test]
+    fn the_agents_rail_lists_the_projects_worktrees() {
+        let sys = SysDto::default();
+        let agents = [agent(1, "one", AgentState::Idle), agent(2, "two", AgentState::Waiting)];
+        let mut ws = detail(vec![agents[0].clone()], None);
+        ws.id = SessionId(7);
+        let tree = |id, name: &str, asks| RailTree {
+            id: SessionId(id),
+            name: name.into(),
+            note: String::new(),
+            agents: 1,
+            asks,
+            unread: false,
+        };
+        let mut view = View { focus: Focus::Agents, ..Default::default() };
+        assert!(matches!(rail_list(&ws.agents, ws.id, &view)[..], [RailRow::Agent(_)]));
+
+        view.rail_trees = vec![tree(5, "main", true), tree(7, "fold", false), tree(9, "x", false)];
+        view.rail_closed = 2;
+        let list = rail_list(&ws.agents, ws.id, &view);
+        assert!(
+            matches!(
+                list[..],
+                [
+                    RailRow::Tree(0),
+                    RailRow::Tree(1),
+                    RailRow::Agent(_),
+                    RailRow::Tree(2),
+                    RailRow::Closed
+                ]
+            ),
+            "{list:?}"
+        );
+        // Somebody else's workspace, before the list has caught up.
+        assert_eq!(rail_list(&ws.agents, SessionId(1), &view).len(), 1);
+
+        let mut b = buf(160, 40);
+        draw(&mut b, 160, 40, &scene(&[], Some(&ws), &sys, &[]), &view, &Theme::default());
+        let rail: Vec<String> =
+            (2..7).map(|y| text_of(&b, y).chars().skip(1).take(26).collect()).collect();
+        assert!(rail[0].starts_with("> main") && rail[0].contains("▲ 1"), "{rail:?}");
+        assert!(rail[1].starts_with("v fold") && !rail[1].contains('1'), "{rail:?}");
+        assert!(rail[2].contains("one") && rail[2].starts_with("  "), "{rail:?}");
+        assert!(rail[4].contains("2 more not open"), "{rail:?}");
+    }
+
     /// On BOOTH the bar scrolls to the project under the fleet's cursor and
     /// leaves the page where it is.
     #[test]
@@ -10643,8 +10978,7 @@ mod tests {
         let sys = SysDto::default();
         let names: Vec<String> = (0..14).map(|i| format!("project-{i}")).collect();
         let sums: Vec<WorkspaceSummary> = names.iter().map(|n| ws_summary(n)).collect();
-        let tabs: Vec<Tab<'_>> =
-            sums.iter().map(|s| Tab { summary: s, host: None, live: true }).collect();
+        let tabs: Vec<Tab<'_>> = sums.iter().map(|s| Tab::new(s, None, true)).collect();
         let view = View { page: Page::Booth, tab: 0, booth_tab: Some(12), ..Default::default() };
         let geom = page_geom(160, 40, &view);
         let strip = tab_strip(&geom.tabbar, &tabs, &view, 1);
@@ -13312,7 +13646,7 @@ mod tests {
         // One machine: nothing to qualify, and the bare path stays bare. This
         // half is the regression guard — qualifying always would put a hostname
         // in front of every single-machine user's footer.
-        let local = [Tab { summary: &summary, host: None, live: true }];
+        let local = [Tab::new(&summary, None, true)];
         let mut b = buf(120, 24);
         draw(
             &mut b,
@@ -13328,7 +13662,7 @@ mod tests {
 
         // Two machines, showing the remote one: the path says where it is, in
         // scp's spelling.
-        let remote = [Tab { summary: &summary, host: Some("gpu-box"), live: true }];
+        let remote = [Tab::new(&summary, Some("gpu-box"), true)];
         let mut b = buf(120, 24);
         draw(
             &mut b,
@@ -13890,10 +14224,7 @@ mod tests {
     fn the_active_chip_carries_a_close_button_where_it_is_hit() {
         let sys = SysDto::default();
         let (a, b_) = (ws_summary("alpha"), ws_summary("beta"));
-        let tabs = [
-            Tab { summary: &a, host: None, live: true },
-            Tab { summary: &b_, host: None, live: true },
-        ];
+        let tabs = [Tab::new(&a, None, true), Tab::new(&b_, None, true)];
         for active in 0..2usize {
             let view = View { tab: active, ..Default::default() };
             let mut b = buf(120, 30);
@@ -14022,10 +14353,7 @@ mod tests {
     fn a_rule_separates_booth_from_the_workspace_chips() {
         let sys = SysDto::default();
         let (a, b_) = (ws_summary("alpha"), ws_summary("beta"));
-        let tabs = [
-            Tab { summary: &a, host: None, live: true },
-            Tab { summary: &b_, host: None, live: true },
-        ];
+        let tabs = [Tab::new(&a, None, true), Tab::new(&b_, None, true)];
         let view = View::default();
         let mut b = buf(120, 30);
         draw(&mut b, 120, 30, &scene(&tabs, None, &sys, &[]), &view, &Theme::default());
@@ -14122,12 +14450,10 @@ mod tests {
             attached_clients: 1,
             autostart: Vec::new(),
         };
-        let tabs = [Tab { summary: &summary, host: None, live: true }];
+        let tabs = [Tab::new(&summary, None, true)];
         // Where the chip ends: one column of margin, then the label the bar
         // actually draws for the tab you are on — bracketed, with its `[x]`.
-        let chip_end = 1 + tab_label(0, &Tab { summary: &summary, host: None, live: true }, true)
-            .chars()
-            .count();
+        let chip_end = 1 + tab_label(0, &Tab::new(&summary, None, true), true).chars().count();
         for cols in [24u16, 30, 40, 60, 120] {
             let mut b = buf(cols, 20);
             draw(
@@ -14168,8 +14494,7 @@ mod tests {
         let sys = SysDto::default();
         let names: Vec<WorkspaceSummary> =
             (0..12).map(|i| ws_summary(&format!("project-{i}"))).collect();
-        let tabs: Vec<Tab<'_>> =
-            names.iter().map(|s| Tab { summary: s, host: None, live: true }).collect();
+        let tabs: Vec<Tab<'_>> = names.iter().map(|s| Tab::new(s, None, true)).collect();
         for cols in [80u16, 120, 200] {
             for daemons in [1usize, 3] {
                 let view = View::default();
@@ -14231,8 +14556,7 @@ mod tests {
     fn the_strip_scrolls_only_far_enough_to_keep_the_active_chip_whole() {
         let names: Vec<WorkspaceSummary> =
             (0..14).map(|i| ws_summary(&format!("project-{i}"))).collect();
-        let tabs: Vec<Tab<'_>> =
-            names.iter().map(|s| Tab { summary: s, host: None, live: true }).collect();
+        let tabs: Vec<Tab<'_>> = names.iter().map(|s| Tab::new(s, None, true)).collect();
         for cols in [80u16, 120, 200] {
             let mut walked = Vec::new();
             for tab in 0..tabs.len() {
@@ -14267,8 +14591,7 @@ mod tests {
         let sys = SysDto::default();
         let names: Vec<WorkspaceSummary> =
             ["alpha", "beta", "gamma"].iter().map(|n| ws_summary(n)).collect();
-        let tabs: Vec<Tab<'_>> =
-            names.iter().map(|s| Tab { summary: s, host: None, live: true }).collect();
+        let tabs: Vec<Tab<'_>> = names.iter().map(|s| Tab::new(s, None, true)).collect();
         for page in [Page::Agents, Page::Booth] {
             let view = View { page, tab: 0, ..Default::default() };
             let mut b = buf(120, 30);
@@ -15445,7 +15768,7 @@ index 1111111..2222222 100644
             attached_clients: 1,
             autostart: Vec::new(),
         }];
-        let tabs = [Tab { summary: &tabs[0], host: None, live: true }];
+        let tabs = [Tab::new(&tabs[0], None, true)];
         draw(
             &mut b,
             100,
@@ -15468,8 +15791,8 @@ index 1111111..2222222 100644
     fn a_chip_keeps_its_width_when_its_machine_goes_away() {
         let s = ws_summary("proj");
         for active in [false, true] {
-            let up = tab_label(0, &Tab { summary: &s, host: None, live: true }, active);
-            let down = tab_label(0, &Tab { summary: &s, host: None, live: false }, active);
+            let up = tab_label(0, &Tab::new(&s, None, true), active);
+            let down = tab_label(0, &Tab::new(&s, None, false), active);
             assert_eq!(
                 up.chars().count(),
                 down.chars().count(),
@@ -15498,7 +15821,7 @@ index 1111111..2222222 100644
         // On BOOTH, so no workspace chip is the active one — the active chip is
         // painted on `accent` and would answer a different question.
         let painted = |live: bool| {
-            let tabs = [Tab { summary: &s, host: None, live }];
+            let tabs = [Tab::new(&s, None, live)];
             let mut b = buf(100, 24);
             draw(
                 &mut b,

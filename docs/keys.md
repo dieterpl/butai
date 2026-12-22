@@ -209,7 +209,9 @@ card: all of these beside the list, with what the buttons and icons mean.
 On the fleet `?` is the card rather than the whole reference, which is still
 the footer's `[help]`.
 
-On a worktree, `x` asks whether to close it or remove it from disk too. See
+On a worktree, `x` asks whether to close it or remove it from disk too. `w`, `M`
+and `x` do the same on a project's AGENTS rail, where `enter` on a worktree goes to
+it. See
 [workbench.md](workbench.md#worktrees-in-booth).
 
 All but `w` and `M` are keys this workbench already had: `a`, `A` and

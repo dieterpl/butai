@@ -93,6 +93,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **1.6.0-dev.9: one tab per project, and its worktrees on the project page.**
+  The tab bar no longer has a tab for every worktree: a project's worktrees share
+  one, called by the project, and its `!` speaks for all of them. Pressing it goes
+  to a worktree with somebody asking, or the one you were last in. When a project
+  has two or more worktrees open, the AGENTS rail lists them, the one you are in
+  open with its agents under it. `enter` or a click switches worktree and the
+  page follows; `w` opens or creates one, `M` moves an agent, and `x` closes or
+  removes one, as in BOOTH. Closing a worktree keeps you in its project, and a
+  tab closing elsewhere no longer moves you to another project. The browser
+  client still has a tab per worktree.
 - **1.6.0-dev.8: worktrees are a layer in BOOTH.** When two or more checkouts of
   one repository are open, BOOTH groups them under one project row and names each
   by its branch, with changed files (`±n`) and unpushed commits (`↑n`). Projects

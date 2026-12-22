@@ -253,8 +253,7 @@ pub fn at(
         // same cursor and the same length — see [`chrome::rail_first`]. A screen
         // row is only the entry while the list fits.
         if geom.agents_rows.contains(x, y) {
-            let len =
-                ws.map_or(0, |w| chrome::rail_agents(&w.agents, w.id, &view.agent_folds).len());
+            let len = ws.map_or(0, |w| chrome::rail_list(&w.agents, w.id, view).len());
             let first = chrome::rail_first(view.agent_sel, len, geom.agents_rows.height);
             return Target::Rail(Focus::Agents, first + (y - geom.agents_rows.y) as usize);
         }
@@ -817,7 +816,7 @@ mod tests {
     #[test]
     fn a_press_on_the_spaces_button_opens_the_menu() {
         let a = summary("alpha");
-        let tabs = [Tab { summary: &a, host: None, live: true }];
+        let tabs = [Tab::new(&a, None, true)];
         let view = View::default();
         let geom =
             Chrome::compute(WIDE, ROWS, false, view.geom, chrome::system_h_wanted(&view.gauges));
@@ -857,7 +856,7 @@ mod tests {
     #[test]
     fn the_booth_chip_is_clickable_and_clear_of_the_first_workspace() {
         let a = summary("alpha");
-        let tabs = [Tab { summary: &a, host: None, live: true }];
+        let tabs = [Tab::new(&a, None, true)];
         for cols in [COLS, WIDE] {
             for page in [Page::Agents, Page::Booth, Page::Files] {
                 let view = View { page, ..Default::default() };
@@ -1259,10 +1258,7 @@ mod tests {
     #[test]
     fn a_click_on_a_tab_chip_names_that_tab() {
         let (a, b) = (summary("alpha"), summary("beta"));
-        let tabs = [
-            Tab { summary: &a, host: None, live: true },
-            Tab { summary: &b, host: None, live: true },
-        ];
+        let tabs = [Tab::new(&a, None, true), Tab::new(&b, None, true)];
         let view = View::default();
         let geom =
             Chrome::compute(COLS, ROWS, false, view.geom, chrome::system_h_wanted(&view.gauges));
@@ -1304,8 +1300,7 @@ mod tests {
     #[test]
     fn the_strip_arrows_reach_the_workspaces_it_cannot_show() {
         let names: Vec<_> = (0..12).map(|i| summary(&format!("project-{i}"))).collect();
-        let tabs: Vec<Tab<'_>> =
-            names.iter().map(|s| Tab { summary: s, host: None, live: true }).collect();
+        let tabs: Vec<Tab<'_>> = names.iter().map(|s| Tab::new(s, None, true)).collect();
         // From the middle, so both ends of the strip have something off them.
         let view = View { tab: 6, ..Default::default() };
         let geom =
@@ -1336,10 +1331,7 @@ mod tests {
     #[test]
     fn the_close_button_is_on_the_active_chip_and_nowhere_else() {
         let (a, b) = (summary("alpha"), summary("beta"));
-        let tabs = [
-            Tab { summary: &a, host: None, live: true },
-            Tab { summary: &b, host: None, live: true },
-        ];
+        let tabs = [Tab::new(&a, None, true), Tab::new(&b, None, true)];
         for active in 0..2usize {
             let view = View { tab: active, ..Default::default() };
             let geom = Chrome::compute(
@@ -1381,7 +1373,7 @@ mod tests {
     #[test]
     fn the_spaces_button_is_clear_of_the_chips() {
         let a = summary("alpha");
-        let tabs = [Tab { summary: &a, host: None, live: true }];
+        let tabs = [Tab::new(&a, None, true)];
         let view = View::default();
         let geom =
             Chrome::compute(COLS, ROWS, false, view.geom, chrome::system_h_wanted(&view.gauges));
@@ -1404,7 +1396,7 @@ mod tests {
     #[test]
     fn the_tab_bar_buttons_are_where_they_are_drawn() {
         let a = summary("alpha");
-        let tabs = [Tab { summary: &a, host: None, live: true }];
+        let tabs = [Tab::new(&a, None, true)];
         let view = View::default();
         let geom =
             Chrome::compute(COLS, ROWS, false, view.geom, chrome::system_h_wanted(&view.gauges));
@@ -1457,7 +1449,7 @@ mod tests {
     #[test]
     fn the_machines_button_opens_the_picker_at_every_count() {
         let a = summary("alpha");
-        let tabs = [Tab { summary: &a, host: None, live: true }];
+        let tabs = [Tab::new(&a, None, true)];
         let view = View::default();
         for cols in [COLS, WIDE] {
             for daemons in [1usize, 3] {

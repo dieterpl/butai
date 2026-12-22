@@ -48,7 +48,7 @@ on the last row. The band is carved left to right — left rail, stage, right ra
 
 ### The tab bar
 
-Left to right: the **booth chip**, a rule, then one chip per workspace across
+Left to right: the **booth chip**, a rule, then one chip per project across
 every connected machine, then the **spaces button**, the **machines button** and
 `[+ new]` hard against the right edge.
 
@@ -77,6 +77,12 @@ and both opened the same MACHINES picker, which is where you add a machine and
 where you let one go. At one machine the button is an offer and `1 host` would
 label a fact that needs no label; past one it is the roll call, which is the
 thing worth pressing.
+
+**A project's worktrees share one chip**, called by the project. Its `!` speaks
+for all of them, and pressing it goes to a worktree with somebody asking, then
+to the one you were last in, then to the main checkout. Which one you are in is
+on the AGENTS rail and in the footer. `[x]` and `alt-x` close that one worktree
+and say which; you stay in the project while another is open.
 
 #### When the workspaces outgrow the row
 
@@ -1099,8 +1105,15 @@ counted on one last row.
   uncommitted files, when the worktree is locked, when its commits are on no
   branch, or while an agent that started there still runs elsewhere.
 
-Each worktree is still a workspace with its own tab. The browser client does not
-draw this layer yet.
+**The project page lists them too.** With two or more open, the AGENTS rail shows
+the project's worktrees: `v` on the one you are in, with its agents under it, and
+`>` on the others, with their changes, their number of agents, and `▲` or `●`
+when somebody there is asking or has finished. `enter` or a click goes to one,
+and STAGE, PROCESSES and CHANGES follow. `w`, `M` and `x` do there what they do in
+BOOTH, and `a` on a worktree starts an agent in it.
+
+Each worktree is still a workspace of its own to the daemon. The browser client
+does not draw this layer yet, and still has a tab per worktree.
 
 **The compute column** shows one summary line per collapsed machine: its name,
 agent count, a meter where space allows, and the busiest resource reading.

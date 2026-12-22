@@ -104,13 +104,36 @@ impl State {
         self.tabs = list;
     }
 
-    /// Move the tab at `from` to `to`, the others shifting along. Local to this
+    /// Move the tab at `from` to `to`, the others shifting along, and its
+    /// project's other worktrees with it: they are one chip. Local to this
     /// client: the daemon keeps no order, and another client's bar is its own.
     pub fn move_tab(&mut self, from: usize, to: usize) {
-        if from < self.tabs.len() && to < self.tabs.len() && from != to {
-            let tab = self.tabs.remove(from);
-            self.tabs.insert(to, tab);
+        if from >= self.tabs.len() || to >= self.tabs.len() {
+            return;
         }
+        let key = |t: &WorkspaceSummary| t.checkout.as_ref().map(|c| c.key.clone());
+        let (moved, over) = (key(&self.tabs[from]), key(&self.tabs[to]));
+        if from == to || (moved.is_some() && moved == over) {
+            return;
+        }
+        // A project stands where its first worktree does, so that is the one
+        // to land beside.
+        let first = |i: usize, k: &Option<String>| match k {
+            Some(_) => self.tabs.iter().position(|t| key(t) == *k).unwrap_or(i),
+            None => i,
+        };
+        let (start, target) = (first(from, &moved), first(to, &over));
+        let anchor = self.tabs[target].id;
+        let ids: Vec<SessionId> = match moved {
+            Some(_) => self.tabs.iter().filter(|t| key(t) == moved).map(|t| t.id).collect(),
+            None => vec![self.tabs[from].id],
+        };
+        let (block, mut rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.tabs).into_iter().partition(|t| ids.contains(&t.id));
+        let at = rest.iter().position(|t| t.id == anchor).unwrap_or(0);
+        let at = at + usize::from(start < target);
+        rest.splice(at..at, block);
+        self.tabs = rest;
     }
 
     pub fn apply(&mut self, event: &ApiEvent) {
@@ -155,6 +178,14 @@ pub struct Daemon {
 }
 
 impl Daemon {
+    /// One with no daemon behind it, for tests that only read its state.
+    #[cfg(test)]
+    pub(crate) fn offline() -> Self {
+        let socket = PathBuf::from("/nowhere");
+        let (_, events) = tokio::sync::mpsc::unbounded_channel();
+        Daemon { api: Api::remote(socket.clone()), state: State::default(), socket, events }
+    }
+
     /// Open a connection to the daemon on *this* machine, spawning it if the
     /// socket is not answering (the same auto-spawn a bare `butai` does).
     ///
