@@ -12502,7 +12502,7 @@ async fn remove_worktree(
     let kin = |w: &&WorkspaceSummary| {
         w.id != ws && w.checkout.as_ref().is_some_and(|c| c.key == here.key)
     };
-    let folder = path.trim_end_matches('/').rsplit('/').next();
+    let folder = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next();
     for w in list.iter().filter(kin) {
         let agents: Vec<AgentDto> = api.get_as(&format!("/v1/workspaces/{}/agents", w.id)).await?;
         let from_here = |a: &&AgentDto| {

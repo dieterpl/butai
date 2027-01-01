@@ -12,7 +12,7 @@ reattaching from another machine picks up mid-sentence.
 [![CI](https://github.com/dieterpl/butai/actions/workflows/ci.yml/badge.svg)](https://github.com/dieterpl/butai/actions/workflows/ci.yml)
 [![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-brightgreen.svg)](LICENSE)
 [![Platform: Linux | macOS | Windows](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey.svg)](#install)
-[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](rust-toolchain.toml)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](rust-toolchain.toml)
 
 ![The butai workbench: an AGENTS rail listing a Claude Code agent, PROCESSES showing dev ok and test FAIL(2), a staged agent reply, and a CHANGES rail with the git working tree](docs/images/workbench.svg)
 
@@ -141,7 +141,7 @@ target below.
 The `musl` builds are fully static — they run on Alpine, on a distroless or
 scratch container, and on any glibc too old for the `gnu` builds.
 
-**From source.** Needs Rust 1.88+.
+**From source.** Needs Rust 1.89+.
 
 ```sh
 git clone https://github.com/dieterpl/butai
@@ -166,8 +166,10 @@ cargo build --release -p butai
 .\target\release\butai.exe
 ```
 
-Windows release artifacts contain `butai.exe`. Once a release includes the
-Windows target, install it with:
+**`butai-setup-<version>.exe`** on the [releases page](https://github.com/dieterpl/butai/releases)
+installs butai as a desktop app, with the command line beside it, and can let your
+other computers [connect to the PC](docs/windows.md#from-your-other-computers).
+For the command line alone:
 
 ```powershell
 Invoke-WebRequest https://raw.githubusercontent.com/dieterpl/butai/main/scripts/install.ps1 -OutFile install.ps1

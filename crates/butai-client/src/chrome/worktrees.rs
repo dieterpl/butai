@@ -262,7 +262,7 @@ impl WorktreeOverlay {
 }
 
 fn folder(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 /// Where a new worktree goes: beside the project's own checkout, named after

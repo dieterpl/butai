@@ -28,7 +28,7 @@ type PathProps = Omit<React.ComponentProps<"span">, "children"> & {
 };
 
 function Path({ className, path, ...props }: PathProps) {
-  const cut = path.lastIndexOf("/") + 1;
+  const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1;
   const dir = path.slice(0, cut);
   const name = path.slice(cut);
   return (

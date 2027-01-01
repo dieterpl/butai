@@ -187,6 +187,13 @@
     height: 100%;
   }
 
+  /* Nothing but the panels scrolls. On a scaled display the page can come out a
+     fraction of a pixel taller than its window, which is enough for a second
+     scrollbar down the side of everything. */
+  html {
+    overflow: hidden;
+  }
+
   body {
     background: var(--color-background);
     color: var(--color-foreground);

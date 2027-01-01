@@ -89,7 +89,7 @@ impl<'a> Tab<'a> {
     /// A chip for one workspace. A worktree is called by its project unless it
     /// was given a name of its own.
     pub fn new(summary: &'a WorkspaceSummary, host: Option<&'a str>, live: bool) -> Self {
-        let folder = summary.cwd.trim_end_matches('/').rsplit('/').next();
+        let folder = summary.cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next();
         let name = match &summary.checkout {
             Some(c) if !c.is_main && folder == Some(summary.name.as_str()) => &c.project,
             _ => &summary.name,

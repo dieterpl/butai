@@ -112,9 +112,30 @@ pub fn spawn_daemon_at(exe: &Path, socket: &Path) -> Result<()> {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        keep_our_output_to_ourselves();
     }
     cmd.spawn().context("spawn butai daemon")?;
     Ok(())
+}
+
+/// Stop a child from being handed this process's own stdin, stdout and stderr.
+///
+/// Giving the daemon null ones is not enough on Windows, where a child gets
+/// every handle that is marked inheritable, and a pipe a caller reads our output
+/// from always is. The daemon then holds the far end of it open for as long as
+/// it lives, and the caller waits that long for us to finish. A later child that
+/// is meant to share them still does: `Stdio::inherit` makes its own copy.
+#[cfg(windows)]
+fn keep_our_output_to_ourselves() {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: takes no pointers. A handle that is missing or of a kind that
+        // has no such flag is refused, and then there was nothing to leak.
+        unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+    }
 }
 
 /// Wrap a connected stream into the channel-based [`Transport`]. `encoding`

@@ -7,8 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **1.6.0-dev.11: Windows has an installer, and an app.** `butai-setup-<version>.exe`
+  is one file to double-click. It opens butai in a window of its own (the browser
+  client, in Electron), puts `butai.exe` on `PATH`, and keeps both on the same
+  daemon. Closing the window leaves the agents running.
+- **1.6.0-dev.11: a Windows PC can be the remote machine.** The app offers it on
+  first start; in a terminal it is `butai service install`. butai then runs in the
+  background from sign-in, or from boot with `--at-boot`, and answers on an SSH
+  server of its own, so the PC needs no OpenSSH. Another computer runs the `ssh`
+  command shown, types a one-time code, and is known by its key from then on. Its
+  butai needs no update: 1.3.0 connects. The server carries butai and nothing else,
+  and the firewall rule admits your own network and Tailscale. Also `butai service
+  pair`, `status` and `uninstall`. See `docs/windows.md`.
+- **1.6.0-dev.11: `butai --json whoami` reports `endpoint`**, what another program
+  opens to reach the daemon: the socket, or on Windows the named pipe.
+
 ### Changed
 
+- **1.6.0-dev.11: building from source needs Rust 1.89**, for the SSH library.
 - **1.6.0-dev.4: the coordinator cleans up after itself.** The built-in
   `coordinator` prompt only offered to close finished panes and delete their
   build folders once work was merged, so leads left worktrees, multi-gigabyte
@@ -28,6 +46,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   OK now makes an exception for the lead's own released leftovers.
 
 ### Fixed
+
+- **1.6.0-dev.11: on Windows, the command that started the daemon never let go of
+  its output.** Anything reading it through a pipe waited until the daemon ended.
+- **1.6.0-dev.11: on Windows, a project's terminals open in the project.** The
+  folder was passed as `\\?\C:\…`, which `cmd.exe` refuses for `C:\Windows`.
+- **1.6.0-dev.11: a Windows machine's projects and worktrees are called by their
+  folder**, where the whole `C:\…` path was taken for the name.
+- **1.6.0-dev.11: the browser client no longer shows a second scrollbar** down the
+  side of the page on a scaled display.
 
 - **1.6.0-dev.6: a repository with large untracked files no longer pins a
   core.** The daemon rescans each workspace's git status every two seconds, and

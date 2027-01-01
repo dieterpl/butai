@@ -1,4 +1,60 @@
-# Native Windows TUI (experimental alpha)
+# Windows (experimental alpha)
+
+## The installer
+
+`butai-setup-<version>.exe`, from a release, is everything in one file. Run it
+and butai opens in a window of its own. It installs, for you and not for the
+whole machine:
+
+- **the desktop app**, which is the browser client in a window. Closing it leaves
+  your agents running;
+- **`butai.exe`** in `%LOCALAPPDATA%\Programs\butai`, on your `PATH`, with the
+  daemon and the terminal client. Both show the same projects.
+
+The installer is not signed, so Windows SmartScreen says it does not recognise
+it: **More info → Run anyway**.
+
+## From your other computers
+
+The first start asks whether to use this PC from your other computers. Say yes,
+allow it once as administrator, and a window shows an address and a code. On the
+other computer:
+
+```sh
+ssh 100.101.102.103        # the address it shows; the password is the code
+```
+
+Then press `alt-h` in butai there and type the same address. From butai 1.4 you
+can start with `alt-h`: it asks for the fingerprint and the code itself. The PC
+needs no OpenSSH server, and the other computer needs no new version of butai.
+
+**Connect → Connect another computer…** in the app makes a code for the next one.
+The same from a terminal:
+
+| | |
+| --- | --- |
+| `butai service install` | turn it on. `--at-boot` also runs it while nobody is signed in; Windows asks for your account password once, not your PIN |
+| `butai service pair` | a new code |
+| `butai service status` | whether it is installed and answering |
+| `butai service uninstall` | turn it off |
+
+What that sets up:
+
+- **A scheduled task**, `butai-<user>`, that runs butai as you and starts it again
+  if it stops. It is in Task Scheduler, not in services.msc.
+- **butai's own SSH server**, on port 22, or 2222 when 22 is taken. It carries
+  butai and nothing else: there is no shell, no file copy and no other forwarding.
+- **A firewall rule** for that port, open to your own network and to Tailscale.
+
+A code works once, for ten minutes, and five wrong guesses end it. What it adds
+is the SSH key the other computer offered, as a line in
+`%USERPROFILE%\.butai\remote\authorized_keys`; delete the line to shut that
+computer out. The log is `service.log` in `%USERPROFILE%\.butai\logs`.
+
+Programs started this way with `--at-boot` have no desktop: a window an agent
+opens is not shown. Sign in to your agents once at the PC first.
+
+## The terminal client
 
 The `butai.exe` binary runs the same terminal workbench, CLI, and persistent
 background daemon as Linux and macOS. Use Windows Terminal on Windows 10 1809+
@@ -11,7 +67,7 @@ existing interface and defaults.
 
 ## Build and run
 
-Install Rust 1.88+ and Visual Studio C++ Build Tools (Desktop development with
+Install Rust 1.89+ and Visual Studio C++ Build Tools (Desktop development with
 C++), then run from the repository root:
 
 ```powershell
@@ -25,7 +81,7 @@ The release workflow builds `x86_64-pc-windows-msvc` natively and packages a
 SHA256SUMS entry, and adds the installation directory to the user's PATH. It
 accepts `-Version` and `-InstallDir`, or `BUTAI_VERSION` and `BUTAI_INSTALL_DIR`.
 Windows assets become available when a release containing this port is cut.
-For manual upgrades, run `butai kill-server`, close all clients, then replace
+`scripts/desktop.sh` builds the installer. For manual upgrades, run `butai kill-server`, close all clients, then replace
 `butai.exe`; saved workspaces return when the daemon starts again.
 
 ## Display compatibility
@@ -104,9 +160,9 @@ releases instead of betas.
 - Shell rows keep their shell label because ConPTY has no Unix foreground
   process-group query. Automatic SSH handoff detection is Unix-only; use the
   host picker on Windows.
-- Remote host discovery expects a Unix shell on the SSH server. Native Windows
-  SSH servers and Unix socket tools such as `curl --unix-socket` are not covered.
-- The browser relay currently expects Unix sockets; this port covers the native TUI.
+- A Windows machine is reached through `butai service`, not through Windows' own
+  OpenSSH server: that one ends what a session started when the session ends.
+- The desktop app shows this PC. Other machines are added in the terminal client.
 
 CI builds and lints the Windows target, tests named-pipe lifecycle and both
 protocols, and exercises ConPTY with a managed process and a batch agent.

@@ -17,6 +17,7 @@
 
 import type { ServerWebSocket } from "bun";
 import type { DaemonRef } from "./roster.ts";
+import { transport, type Connection } from "./transport.ts";
 
 export interface WsData {
   daemon: DaemonRef;
@@ -29,30 +30,26 @@ const HEADER = 4;
  * Per-connection state.
  *
  * The two hazards this exists for. **A stream is not a sequence of messages**:
- * `Bun.connect`'s `data` callback hands over whatever arrived, which may be half
+ * the socket's `data` callback hands over whatever arrived, which may be half
  * a frame or three and a half, so frames are cut out of an accumulating buffer
  * rather than assumed to arrive whole. And **the browser can talk before the
  * daemon socket is open** — the upgrade completes immediately, the dial does
  * not — so early messages are queued rather than dropped, which is exactly the
  * window the client's `hello` lands in.
  */
-class Bridge {
+export class Bridge {
   private buf = new Uint8Array(0);
-  private daemon: Bun.Socket<undefined> | null = null;
+  private daemon: Connection | null = null;
   private pending: Uint8Array[] = [];
   private closed = false;
 
-  constructor(private readonly ws: ServerWebSocket<WsData>) {}
+  constructor(private readonly ws: { send(text: string): unknown; close(): void }) {}
 
   async dial(ref: DaemonRef): Promise<void> {
     try {
-      this.daemon = await Bun.connect({
-        unix: ref.socket,
-        socket: {
-          data: (_s, chunk) => this.fromDaemon(chunk),
-          close: () => this.close(),
-          error: () => this.close(),
-        },
+      this.daemon = await transport().connect(ref.socket, {
+        data: (chunk) => this.fromDaemon(chunk),
+        close: () => this.close(),
       });
     } catch (e) {
       // Best-effort: tell the browser, then close.

@@ -11,13 +11,16 @@
 // What is left is one directory of hashed assets and one `index.html`.
 
 import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // `web/`, from `web/server/`. Resolved from this module's own location rather
 // than from the working directory, so `bun server/index.ts` works from anywhere
 // — including inside the image, where the CWD is not the source tree.
-const ROOT = dirname(dirname(Bun.fileURLToPath(import.meta.url)));
-const DIST = join(ROOT, "dist");
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+// The desktop app is one bundled file and keeps the client somewhere else.
+const DIST = process.env.BUTAI_WEB_DIST ?? join(ROOT, "dist");
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -53,8 +56,8 @@ const FAVICON =
   "</svg>";
 
 async function file(path: string): Promise<Response | null> {
-  const f = Bun.file(path);
-  if (!(await f.exists())) return null;
+  const body = await readFile(path).catch(() => null);
+  if (!body) return null;
   const type = TYPES[extname(path)] ?? "application/octet-stream";
   // The bundle's filenames carry a content hash, so they can be cached for a
   // year; `index.html` names them and must never be. Getting this the wrong way
@@ -62,7 +65,7 @@ async function file(path: string): Promise<Response | null> {
   const cache = path.endsWith("index.html")
     ? "no-cache"
     : "public, max-age=31536000, immutable";
-  return new Response(f, { headers: { "Content-Type": type, "Cache-Control": cache } });
+  return new Response(body as BodyInit, { headers: { "Content-Type": type, "Cache-Control": cache } });
 }
 
 /**

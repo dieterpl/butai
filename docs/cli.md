@@ -719,6 +719,26 @@ socket path. `ssh -L` needs that path and cannot guess it: it forwards the path
 verbatim without shell expansion, and `~/.butai/butai.sock` is not guaranteed
 anyway. See [remote.md](remote.md).
 
+`--json` adds `endpoint`: what another program opens to reach that daemon. It is
+the socket again, or on Windows the named pipe that stands in for it.
+
+## `butai service`
+
+```powershell
+butai service install [--port <PORT>] [--at-boot]
+butai service pair
+butai service status
+butai service uninstall [--all]
+```
+
+Windows only: keeps butai running in the background and lets your other computers
+connect to it over SSH. `install` and `pair` print an address and a one-time code;
+with `--json`, `{destination, other_destinations, command, code, expires_in,
+fingerprint, port}`. `status --json` is `{installed, answering, port,
+paired_keys}`. `uninstall --all` removes `butai.exe` and its `PATH` entry too. On
+Linux and macOS the machine's own SSH server does this job, and `install` says so.
+See [windows.md](windows.md#from-your-other-computers).
+
 ## `butai update`
 
 ```sh
@@ -942,7 +962,7 @@ shape:
 | command | shape |
 |---|---|
 | `ls` | `SessionInfo[]` — `{id, name, windows, attached_clients, cwd}` |
-| `whoami` | `{inside_butai, pane, workspace, parent, socket}` |
+| `whoami` | `{inside_butai, pane, workspace, parent, socket, endpoint}` |
 | `pane ls`, `agent ls` | `{pane, kind, label, status, staged, role?, labels?, origin?, parent?, forked?}[]` |
 | `agent tag` | `{pane, role, labels, origin}` |
 | `agent spawn` | `{"pane":42}` |
@@ -1151,6 +1171,7 @@ of them takes the stage; you never divide a pane.
 | `--json` / `--quiet` rendering | `crates/butai/src/out.rs` |
 | the ssh handoff and its DA2 handshake | `crates/butai/src/handoff.rs` |
 | `proxy` | `crates/butai/src/proxy.rs` |
+| `service`: the SSH server, pairing, the Windows task and firewall rule | `crates/butai/src/service/` |
 | `standalone` | `crates/butai/src/standalone.rs` |
 | attaching, the nesting guard, workspace bootstrap | `crates/butai-client/src/lib.rs` |
 | connect-or-spawn, the spawn lock, framed control requests | `crates/butai-client/src/conn.rs` |

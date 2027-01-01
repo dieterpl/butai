@@ -107,6 +107,9 @@ pub enum Cmd {
     /// Inspect and start managed processes
     #[command(subcommand, visible_alias = "proc")]
     Process(process::ProcCmd),
+    /// Let another computer connect to this one (Windows)
+    #[command(subcommand)]
+    Service(crate::service::ServiceCmd),
     /// Report which pane and workspace this command is running in
     Whoami,
     /// Kill a session
@@ -212,6 +215,7 @@ pub fn run(cli: Cli) -> Result<u8> {
             let ctx = ctx_for(socket);
             block_on(async move { process::run(cmd, &ctx).await })
         }
+        Some(Cmd::Service(cmd)) => crate::service::run(cmd, &socket, &Out::new(json, quiet)),
         Some(Cmd::Whoami) => whoami(&Out::new(json, quiet), &socket).map(|_| crate::exit::OK),
         Some(Cmd::Update { check, yes, daemon }) => {
             let out = Out::new(json, quiet);
@@ -268,6 +272,7 @@ fn whoami(out: &Out, socket: &std::path::Path) -> Result<()> {
         "workspace": ws,
         "parent": parent.map(|p| p.0),
         "socket": socket.display().to_string(),
+        "endpoint": butai_protocol::local::endpoint(socket)?,
     });
     out.emit_owned(&value, |w| {
         match pane {

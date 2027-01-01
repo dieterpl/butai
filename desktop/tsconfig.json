@@ -1,0 +1,5 @@
+{
+  "extends": "../web/tsconfig.json",
+  "compilerOptions": { "types": ["bun", "node"], "paths": {} },
+  "include": ["src", "test"]
+}

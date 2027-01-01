@@ -3096,7 +3096,7 @@ impl ServerCore {
                         Some(p) => {
                             let dir = PathBuf::from(p);
                             if dir.is_dir() {
-                                Ok(dir.canonicalize().unwrap_or(dir))
+                                Ok(canonical(dir))
                             } else {
                                 Err(format!("not a directory: {p}"))
                             }
@@ -5835,6 +5835,24 @@ fn build_stack_dtos(containers: &[crate::workbench::Container]) -> Vec<StackDto>
     stacks
 }
 
+/// A directory by its one real name, or as it was given when it has none.
+fn canonical(dir: PathBuf) -> PathBuf {
+    match dir.canonicalize() {
+        Ok(real) => real.to_str().and_then(without_verbatim).map(PathBuf::from).unwrap_or(real),
+        Err(_) => dir,
+    }
+}
+
+/// `C:\proj` for the `\\?\C:\proj` that Windows calls it. They are the same folder,
+/// but `cmd.exe` takes the long form for a network path, refuses to start in it
+/// and opens in `C:\Windows` instead.
+fn without_verbatim(path: &str) -> Option<&str> {
+    let plain = path.strip_prefix(r"\\?\")?;
+    // Only a drive path means the same without it, and only while it is short
+    // enough to be used that way.
+    (plain.as_bytes().get(1) == Some(&b':') && plain.len() < 260).then_some(plain)
+}
+
 /// List a host directory for the folder picker. `None`/empty defaults to the
 /// user's home directory (falling back to `/`). Directories are listed first.
 // `Err` is the reply itself; see `build_tree`.
@@ -5844,7 +5862,7 @@ fn build_browse(path: Option<&str>) -> Result<BrowseDto, ApiReply> {
         Some(p) => PathBuf::from(p),
         None => dirs_home().unwrap_or_else(|| PathBuf::from("/")),
     };
-    let dir = dir.canonicalize().unwrap_or(dir);
+    let dir = canonical(dir);
     let rd = std::fs::read_dir(&dir)
         .map_err(|e| ApiReply::BadRequest(format!("{}: {e}", dir.display())))?;
     let mut entries = Vec::new();
@@ -5947,6 +5965,15 @@ mod tests {
     use crate::config::AgentDef;
     use butai_protocol::{Encoding, KeyEvent};
     use tokio::sync::mpsc::unbounded_channel;
+
+    #[test]
+    fn a_windows_folder_is_named_the_way_cmd_takes_it() {
+        assert_eq!(without_verbatim(r"\\?\C:\proj"), Some(r"C:\proj"));
+        assert_eq!(without_verbatim(r"\\?\UNC\nas\share"), None, "not a drive");
+        assert_eq!(without_verbatim(r"C:\proj"), None);
+        assert_eq!(without_verbatim("/home/me"), None);
+        assert_eq!(without_verbatim(&format!(r"\\?\C:\{}", "a".repeat(300))), None);
+    }
 
     /// A chat's role and labels are written into `session.json` and read back,
     /// and a file from before they existed still loads — untagged, which is how

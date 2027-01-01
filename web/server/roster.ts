@@ -220,7 +220,7 @@ export function checkSocketPath(path: string, allowed: readonly string[]): strin
  * the mounts are written. A file would be a second place for the same fact to be
  * wrong.
  */
-export function parseDaemons(env: Record<string, string | undefined> = Bun.env): DaemonRef[] {
+export function parseDaemons(env: Record<string, string | undefined> = process.env): DaemonRef[] {
   const specs: Array<[string | null, string, boolean]> = [
     [(env.BUTAI_SOCKET_NAME ?? "").trim() || "local", env.BUTAI_SOCKET || DEFAULT_SOCKET, true],
   ];

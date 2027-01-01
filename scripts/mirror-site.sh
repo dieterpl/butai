@@ -26,7 +26,8 @@
 # Pages deploys a whole site at a time, so every run rebuilds it from the
 # releases rather than adding one: the newest MIRROR_DEV prereleases and
 # MIRROR_STABLE stable releases. A Pages site is capped at 1 GB, and a release
-# is about 60 MB.
+# is about 60 MB, plus 120 MB for the Windows installer. So the installer is kept
+# for the newest release of each track only.
 #
 # It downloads through `gh`, which signs in — the path that kept working.
 #
@@ -53,6 +54,9 @@ tags=$(jq -r --argjson dev "$MIRROR_DEV" --argjson stable "$MIRROR_STABLE" '
     ([.[] | select(.prerelease)][:$dev] + [.[] | select(.prerelease | not)][:$stable])
     | sort_by(.published_at) | reverse | .[].tag_name' <<<"$all")
 
+newest=$(jq -r '[([.[] | select(.prerelease)][0]), ([.[] | select(.prerelease | not)][0])]
+    | .[] | .tag_name // empty' <<<"$all")
+
 # A tag or a file name is written into paths, JSON and HTML below. Ours are
 # all plain, and anything else is skipped rather than escaped.
 plain() { [[ $1 =~ ^[A-Za-z0-9._-]+$ ]]; }
@@ -65,6 +69,7 @@ for tag in $tags; do
     rm -rf "$dir"
     mkdir -p "$dir"
     gh release download "$tag" --repo "$REPO" --dir "$dir"
+    grep -qxF "$tag" <<<"$newest" || rm -f "$dir"/butai-setup-*.exe
 
     release=$(jq --arg t "$tag" '.[] | select(.tag_name == $t)' <<<"$all")
     assets='[]'

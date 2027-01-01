@@ -54,8 +54,8 @@ const q = (id: Qid): string => String(id);
 
 const why = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-/** The last segment of a path — what a worktree is called, for a toast. */
-const base = (path: string): string => path.replace(/\/+$/, "").split("/").pop() || path;
+/** The last segment of a path — what a worktree is called, for a toast. A Windows daemon spells it with `\`. */
+const base = (path: string): string => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
 
 /**
  * One field of the shell's question.

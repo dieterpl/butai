@@ -76,6 +76,15 @@ pub fn background_async_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::
 }
 
 /// Nonblocking lifetime lock for the daemon. Unix retains its original flock.
+/// What a program that is not butai opens to reach the daemon on `path`: the
+/// socket itself, or on Windows the named pipe that stands in for it.
+pub fn endpoint(path: &std::path::Path) -> io::Result<String> {
+    #[cfg(unix)]
+    return Ok(path.display().to_string());
+    #[cfg(windows)]
+    return windows::pipe_name(path);
+}
+
 pub fn try_lock_exclusive(file: &std::fs::File) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -220,7 +229,7 @@ mod windows {
         }
     }
 
-    fn pipe_name(path: &Path) -> io::Result<String> {
+    pub fn pipe_name(path: &Path) -> io::Result<String> {
         use std::os::windows::ffi::OsStrExt;
         let absolute = std::path::absolute(path)?;
         let mut hash = Sha256::new();

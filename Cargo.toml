@@ -9,10 +9,10 @@ members = [
 ]
 
 [workspace.package]
-version = "1.6.0-dev.10"
+version = "1.6.0-dev.11"
 edition = "2021"
 license = "MPL-2.0"
-rust-version = "1.88"
+rust-version = "1.89"
 repository = "https://github.com/dieterpl/butai"
 homepage = "https://github.com/dieterpl/butai"
 
@@ -21,10 +21,10 @@ homepage = "https://github.com/dieterpl/butai"
 # what `cargo publish` rewrites the dependency to. Without it, packaging fails
 # with "all dependencies must have a version requirement specified". Bump these
 # with `workspace.package.version`.
-butai-protocol = { path = "crates/butai-protocol", version = "1.6.0-dev.10" }
-butai-update = { path = "crates/butai-update", version = "1.6.0-dev.10" }
-butai-server = { path = "crates/butai-server", version = "1.6.0-dev.10" }
-butai-client = { path = "crates/butai-client", version = "1.6.0-dev.10" }
+butai-protocol = { path = "crates/butai-protocol", version = "1.6.0-dev.11" }
+butai-update = { path = "crates/butai-update", version = "1.6.0-dev.11" }
+butai-server = { path = "crates/butai-server", version = "1.6.0-dev.11" }
+butai-client = { path = "crates/butai-client", version = "1.6.0-dev.11" }
 
 anyhow = "1"
 thiserror = "2"
@@ -96,6 +96,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_IO",
     "Win32_System_SystemInformation",
     "Win32_System_Console",
+    "Win32_System_Registry",
     "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -124,6 +125,20 @@ png = "0.18"
 # with no system trust store to read. It is blocking, so the client calls it
 # from `spawn_blocking` and never from the event loop.
 ureq = "3"
+# The SSH server of `butai service`, which is how a Windows machine is reached:
+# Windows has no Unix sockets to forward and its own sshd ends what it started
+# when you disconnect. It listens on the network, so stay on the newest release;
+# most of this crate's advisories are fixed in the last few. Only what a current
+# OpenSSH client negotiates is compiled in, on the `ring` that rustls already
+# brought.
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "key-rsa",
+    "key-ecdsa",
+] }
+rand = "0.10"
 # Checking a downloaded tarball against the release's SHA256SUMS before
 # anything is executed. rustls brings a SHA-256 with it, but not behind an API
 # worth reaching through; this is the crate that says what it does.

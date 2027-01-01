@@ -1,0 +1,28 @@
+# The Windows installer: `scripts/desktop.sh` runs this.
+appId: io.github.dieterpl.butai
+productName: butai
+directories:
+  output: ../dist/desktop
+  buildResources: assets
+# `build/main.js` is a single bundled file, so nothing from node_modules ships.
+files:
+  - build/main.js
+  - package.json
+  - "!node_modules"
+extraResources:
+  - from: ../web/dist
+    to: web
+win:
+  target: [{ target: nsis, arch: [x64] }]
+  # Not `butai.exe`: that name is the command line's, and both can be on PATH.
+  executableName: butai-desktop
+  extraResources:
+    - from: build/bin/butai.exe
+      to: bin/butai.exe
+nsis:
+  oneClick: true
+  perMachine: false
+  artifactName: butai-setup-${version}.exe
+  shortcutName: butai
+  include: assets/installer.nsh
+publish: null

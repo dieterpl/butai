@@ -35,12 +35,16 @@ Five crates, and the dependency direction is the point of the split:
 | `butai-server` | the daemon. The core actor, terminal panes and their PTY threads, the VT emulator, cell-run rendering, the git status cache and `git` process execution, the HTTP facade, telemetry | `butai-protocol`, `butai-update` |
 | `butai-update` | the self-updater. The GitHub release and its mirror, the artifact this build is, its digest or `SHA256SUMS`, the swap and the exec. The only outbound network in the tree | nothing in the workspace |
 | `butai-client` | the terminal client. Chrome geometry and row models, the keymap, palettes, the hit registry, ssh dialling, clipboard, terminal restore | `butai-protocol`, `butai-update` |
-| `butai` | the binary. Clap command tree, exit codes, `proxy`, `standalone`, the ssh handoff | all four |
+| `butai` | the binary. Clap command tree, exit codes, `proxy`, `standalone`, `service`, the ssh handoff | all four |
 
 `crates/butai-server/tests/` holds the two end-to-end suites; every other test
 lives in a `#[cfg(test)] mod tests` beside the code it covers. Roughly: 26 tests
 in `butai-protocol`, 198 in `butai-server`, 512 in `butai-client`, 28 in
 `butai`, 16 in `butai-update`, plus 39 e2e HTTP tests and 19 e2e socket tests.
+
+`desktop/` is the Windows app: Electron around the browser client in `web/`, with
+the same bridge (`web/server/handle.ts`) on Node instead of Bun.
+`scripts/desktop.sh` packs it, the client and a `butai.exe` into the installer.
 
 [`architecture.md`](architecture.md) is the map of what those crates *do*; this
 page is only about building and checking them.
@@ -50,7 +54,7 @@ page is only about building and checking them.
 | File | Says |
 | --- | --- |
 | `rust-toolchain.toml` | channel `stable`, components `rustfmt` and `clippy`. No pinned date — CI runs `rustup show` and takes whatever stable is current |
-| `Cargo.toml` `[workspace.package]` | `edition = "2021"`, `rust-version = "1.88"`, `license = "MPL-2.0"` |
+| `Cargo.toml` `[workspace.package]` | `edition = "2021"`, `rust-version = "1.89"`, `license = "MPL-2.0"` |
 | `Cargo.toml` `[workspace]` | `resolver = "2"`, four members |
 | `Cargo.toml` `[workspace.lints.clippy]` | `dbg_macro = "warn"`, `todo = "warn"` — with CI's `-D warnings` both are errors there |
 | `Cargo.toml` `[profile.release]` | `lto = "thin"`, `strip = true` |

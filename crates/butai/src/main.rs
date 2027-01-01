@@ -23,6 +23,7 @@ mod handoff {
 }
 mod out;
 mod proxy;
+mod service;
 mod standalone;
 mod target;
 

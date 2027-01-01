@@ -24,6 +24,7 @@ daemon somebody else's product dials is [embedding.md](embedding.md).
 | **A `[[remote]] host` block** | nothing — the client runs `ssh` for you | `butai` findable, and a key that works **without a prompt** | Dialled after the first frame on its own task; failures land in the footer |
 | **The host picker** | `alt-h`, choose a machine | same as above | Same, plus the machine is written into `config.toml` once it answers |
 | **The ssh handoff** | `ssh host`, then type `butai` | `butai` on that machine | Silent no-op if the near terminal is not a butai pane. See [`remote_announce`](#remote_announce) |
+| **A Windows machine** | the host picker, or any row above that uses `ssh` | `butai service install`, once | See [windows.md](windows.md#from-your-other-computers) |
 | **A private daemon** | `butai standalone` | — | Not reachable at all, by design: a socket in a `0700` directory named for the pid, removed on exit |
 
 Two of these are the whole architecture and the rest are conveniences:
@@ -513,6 +514,12 @@ rather than a fresh dial — a visible stall on any link with latency. It re-poi
 second connection.
 
 ## Security
+
+**`butai service` is the one thing that listens on the network**, and only on a
+Windows machine where somebody installed it. It is a separate process from the
+daemon: an SSH server that takes public keys only, except while a pairing code is
+open, and that offers the daemon's socket and no shell. Whoever it lets in can do
+everything below.
 
 **What the code enforces:**
 
