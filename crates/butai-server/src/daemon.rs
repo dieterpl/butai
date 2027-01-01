@@ -28,6 +28,12 @@ pub fn run(socket_path: &Path) -> Result<()> {
         .with_ansi(false)
         .init();
 
+    // What an update moved aside while it was still running.
+    #[cfg(windows)]
+    if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        butai_update::remove_replaced(dir);
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let restart_into = rt.block_on(async move {
         let dir = socket_path.parent().context("socket path has no parent")?;
@@ -86,7 +92,10 @@ pub fn run(socket_path: &Path) -> Result<()> {
     if let Some(staged) = restart_into {
         let install = staged.install_path().to_path_buf();
         butai_update::swap(&staged)?;
+        #[cfg(unix)]
         return Err(butai_update::restart(&install));
+        #[cfg(windows)]
+        return butai_update::restart_detached(&install);
     }
     Ok(())
 }

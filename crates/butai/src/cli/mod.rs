@@ -140,6 +140,13 @@ pub enum Cmd {
         /// `ssh` away. It has to be allowed there: `[update] allow_remote`.
         #[arg(long, conflicts_with = "check")]
         daemon: bool,
+        /// Fetch the Windows installer of a newer release and say where it is.
+        /// The desktop app runs it
+        #[arg(long, hide = true, conflicts_with = "daemon")]
+        installer: bool,
+        /// Ask nobody when `[update] check` is off: nobody typed this
+        #[arg(long, hide = true)]
+        unasked: bool,
     },
     /// Run the daemon in the foreground (normally spawned automatically)
     Daemon,
@@ -217,9 +224,11 @@ pub fn run(cli: Cli) -> Result<u8> {
         }
         Some(Cmd::Service(cmd)) => crate::service::run(cmd, &socket, &Out::new(json, quiet)),
         Some(Cmd::Whoami) => whoami(&Out::new(json, quiet), &socket).map(|_| crate::exit::OK),
-        Some(Cmd::Update { check, yes, daemon }) => {
+        Some(Cmd::Update { check, yes, daemon, installer, unasked }) => {
             let out = Out::new(json, quiet);
-            if daemon {
+            if installer {
+                update_installer(&out, check, unasked)
+            } else if daemon {
                 update_daemon(&socket, &out, yes || quiet)
             } else {
                 update(&socket, &out, check, yes || quiet)
@@ -290,6 +299,31 @@ fn whoami(out: &Out, socket: &std::path::Path) -> Result<()> {
         writeln!(w, "socket {}", socket.display())?;
         Ok(())
     })
+}
+
+/// The desktop app's half of an update. The app and the `butai.exe` in it are one
+/// version, so comparing this build is comparing that app.
+fn update_installer(out: &Out, check_only: bool, unasked: bool) -> Result<u8> {
+    use butai_client::update;
+
+    let (config, _) = butai_client::config::Config::load();
+    let offer = if unasked && !update::enabled(config.update.check) {
+        None
+    } else {
+        update::check_installer(config.update.channel)?
+    };
+    let path = match &offer {
+        Some(offer) if !check_only => Some(update::download_installer(offer)?),
+        _ => None,
+    };
+    let value = serde_json::json!({
+        "current": update::CURRENT,
+        "update_available": offer.is_some(),
+        "latest": offer.map(|o| o.version),
+        "installer": path,
+    });
+    out.emit_owned(&value, |w| Ok(writeln!(w, "{value}")?))?;
+    Ok(crate::exit::OK)
 }
 
 /// `butai update` — the deliberate form of the prompt the workbench raises.

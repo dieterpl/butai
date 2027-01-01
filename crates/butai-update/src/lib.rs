@@ -79,9 +79,10 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// value other than `0`.
 const NO_CHECK_ENV: &str = "BUTAI_NO_UPDATE_CHECK";
 
-/// Nothing published is anywhere near this. It exists so a wrong URL cannot
-/// stream into memory until the machine gives up.
-const MAX_DOWNLOAD: u64 = 128 * 1024 * 1024;
+/// Nothing published is anywhere near this: the Windows installer is the largest
+/// at about 128 MB. It exists so a wrong URL cannot stream into memory until the
+/// machine gives up.
+const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 
 /// A newer release, and everything needed to fetch the part of it this machine
 /// wants.
@@ -298,6 +299,11 @@ pub fn asset_name(version: &str) -> String {
 /// symlink would silently replace the link instead of the program.
 pub fn install_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("locate the running butai")?;
+    // Windows' real name for it is the `\\?\C:\…` form, which is nothing to show
+    // a person or to start a program by, and nobody installs butai as a link there.
+    #[cfg(windows)]
+    return Ok(exe);
+    #[cfg(unix)]
     std::fs::canonicalize(&exe).with_context(|| format!("resolve {}", exe.display()))
 }
 
@@ -309,31 +315,40 @@ pub fn install_path() -> Result<PathBuf> {
 /// stopped is the worst possible moment, and an update offer that cannot be
 /// carried out is worse than no offer at all.
 pub fn writable_install_path() -> Result<PathBuf> {
-    #[cfg(windows)]
-    bail!("in-place updates are not supported on Windows yet — install the new release manually");
-    #[cfg(unix)]
-    {
-        let path = install_path()?;
-        let dir = path.parent().unwrap_or(Path::new("/"));
+    let path = install_path()?;
+    let dir = path.parent().unwrap_or(Path::new("/"));
 
-        if in_cargo_target(&path) {
-            bail!(
-                "{} is a build in a cargo target directory — cargo owns it, so it is not \
+    if in_cargo_target(&path) {
+        bail!(
+            "{} is a build in a cargo target directory — cargo owns it, so it is not \
              replaced from here",
-                path.display()
-            );
-        }
-        // The directory, not the file: the swap is a `rename` into it, which needs
-        // write on the directory and says nothing about the mode of the old file.
-        if rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_err() {
-            bail!(
-                "butai is installed at {}, which this user cannot write — re-run \
-             scripts/install.sh, or install somewhere writable with BUTAI_INSTALL_DIR",
-                path.display()
-            );
-        }
-        Ok(path)
+            path.display()
+        );
     }
+    // The directory, not the file: the swap is a `rename` into it, which needs
+    // write on the directory and says nothing about the mode of the old file.
+    if !can_write(dir) {
+        bail!(
+            "butai is installed at {}, which this user cannot write — re-run \
+             the install script, or install somewhere writable with BUTAI_INSTALL_DIR",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn can_write(dir: &Path) -> bool {
+    rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_ok()
+}
+
+/// Windows answers this only by trying.
+#[cfg(windows)]
+fn can_write(dir: &Path) -> bool {
+    let probe = dir.join(format!(".{BIN}-write-{}", std::process::id()));
+    let made = std::fs::File::create(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    made
 }
 
 /// Is this binary a cargo build rather than an installed one?
@@ -348,7 +363,6 @@ pub fn writable_install_path() -> Result<PathBuf> {
 /// how this tree is usually built. What survives the move is the `CACHEDIR.TAG`
 /// cargo writes at the root of a target directory: it is there to keep backup
 /// tools out, and it is the only thing that identifies one wherever it was put.
-#[cfg(any(unix, test))]
 fn in_cargo_target(path: &Path) -> bool {
     let mut parts = path.components().rev().skip(1).map(|c| c.as_os_str());
     let profile = parts.next();
@@ -368,14 +382,12 @@ fn in_cargo_target(path: &Path) -> bool {
 }
 
 /// How many directories above a binary [`in_cargo_target`] looks for the tag.
-#[cfg(any(unix, test))]
 const CARGO_TARGET_DEPTH: usize = 8;
 
 /// Does this directory carry the tag cargo puts at the root of a target dir?
 ///
 /// The Cache Directory Tagging Specification's magic string, which cargo writes
 /// verbatim.
-#[cfg(any(unix, test))]
 fn is_cargo_cache_dir(dir: &Path) -> bool {
     const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
     std::fs::read(dir.join("CACHEDIR.TAG")).is_ok_and(|b| b.starts_with(SIGNATURE))
@@ -433,7 +445,14 @@ const DEV_PAGE: u32 = 30;
 /// requests with a 504 for days.
 pub fn check(channel: Channel) -> Result<Option<Offer>> {
     let install = writable_install_path()?;
+    // A repository that has published nothing this build can compare itself
+    // against. Nothing to offer, and nothing wrong either.
+    let Some(release) = newest(channel)? else { return Ok(None) };
+    offer(release, asset_name, install)
+}
 
+/// The newest release on `channel`, from GitHub or else from the mirror.
+fn newest(channel: Channel) -> Result<Option<Release>> {
     let releases = match published(channel) {
         Ok(releases) => releases,
         Err(github) => {
@@ -443,11 +462,7 @@ pub fn check(channel: Channel) -> Result<Option<Offer>> {
             })?
         }
     };
-    // A repository that has published nothing this build can compare itself
-    // against. Nothing to offer, and nothing wrong either.
-    let Some(release) = pick(releases) else { return Ok(None) };
-
-    offer(release, install)
+    Ok(pick(releases))
 }
 
 /// What GitHub publishes on `channel`: the one latest release, or the list.
@@ -511,7 +526,11 @@ fn pick(releases: Vec<Release>) -> Option<Release> {
 /// The tail both channels share: the same comparison, the same artifact lookup
 /// and the same checksums, so the only thing a channel decides is which release
 /// arrives here.
-fn offer(release: Release, install: PathBuf) -> Result<Option<Offer>> {
+fn offer(
+    release: Release,
+    asset_name: fn(&str) -> String,
+    install: PathBuf,
+) -> Result<Option<Offer>> {
     let version = release.tag_name.trim_start_matches('v').to_string();
     if !newer(&version, CURRENT) {
         return Ok(None);
@@ -565,6 +584,15 @@ fn sources(tag: &str, asset: &Asset) -> Vec<String> {
 /// and an exec, neither of which can hang on a slow link with the terminal
 /// already torn down.
 pub fn stage(offer: &Offer) -> Result<Staged> {
+    let tarball = fetch(offer)?;
+    let binary = extract_binary(&tarball, &offer.asset)?;
+    let tmp = stage_beside(&offer.install, &binary)?;
+
+    Ok(Staged { version: offer.version.clone(), tmp, install: offer.install.clone() })
+}
+
+/// Download an offer's file and check it against what the release recorded.
+fn fetch(offer: &Offer) -> Result<Vec<u8>> {
     let tarball = first_answer(&offer.urls, RETRY_PAUSE, get_bytes)
         .with_context(|| format!("download {}", offer.asset))?;
 
@@ -583,11 +611,37 @@ pub fn stage(offer: &Offer) -> Result<Staged> {
     } else {
         tracing::warn!("release {} publishes no SHA256SUMS", offer.version);
     }
+    Ok(tarball)
+}
 
-    let binary = extract_binary(&tarball, &offer.asset)?;
-    let tmp = stage_beside(&offer.install, &binary)?;
+// ── the Windows installer ────────────────────────────────────────────────
 
-    Ok(Staged { version: offer.version.clone(), tmp, install: offer.install.clone() })
+/// `butai-setup-1.6.0.exe`, as `desktop/electron-builder.yml` names it.
+fn installer_name(version: &str) -> String {
+    format!("{BIN}-setup-{version}.exe")
+}
+
+/// [`check`] for the desktop app, which is updated by running the installer of
+/// the new release rather than by swapping one file. `install` is where
+/// [`download_installer`] will put it.
+pub fn check_installer(channel: Channel) -> Result<Option<Offer>> {
+    let Some(release) = newest(channel)? else { return Ok(None) };
+    let to = std::env::temp_dir().join("butai-update");
+    offer(release, installer_name, to)
+}
+
+/// Fetch and verify an installer, and say where it is.
+///
+/// Written out only once its checksum holds, so a file there is a good one. What
+/// an earlier update left behind goes first: each is over 100 MB.
+pub fn download_installer(offer: &Offer) -> Result<PathBuf> {
+    let bytes = fetch(offer)?;
+    let _ = std::fs::remove_dir_all(&offer.install);
+    std::fs::create_dir_all(&offer.install)
+        .with_context(|| format!("create {}", offer.install.display()))?;
+    let path = offer.install.join(&offer.asset);
+    std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
 }
 
 /// Check a download against the release's `SHA256SUMS`.
@@ -633,8 +687,11 @@ fn extract_binary(tarball: &[u8], asset: &str) -> Result<Vec<u8>> {
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let is_binary =
-            entry.path().map(|p| p.file_name() == Some(std::ffi::OsStr::new(BIN))).unwrap_or(false);
+        let named = format!("{BIN}{}", std::env::consts::EXE_SUFFIX);
+        let is_binary = entry
+            .path()
+            .map(|p| p.file_name() == Some(std::ffi::OsStr::new(&named)))
+            .unwrap_or(false);
         if !is_binary {
             continue;
         }
@@ -688,9 +745,47 @@ fn stage_beside(install: &Path, binary: &[u8]) -> Result<PathBuf> {
 /// path — which is why [`stage_beside`] puts the download in the install
 /// directory rather than a temp dir, `rename` not crossing filesystems.
 pub fn swap(staged: &Staged) -> Result<()> {
-    std::fs::rename(&staged.tmp, &staged.install).with_context(|| {
+    replace(&staged.tmp, &staged.install).with_context(|| {
         format!("install {} over {}", staged.tmp.display(), staged.install.display())
     })
+}
+
+/// Move a program file over another one, which may be running.
+#[cfg(unix)]
+pub fn replace(new: &Path, install: &Path) -> std::io::Result<()> {
+    std::fs::rename(new, install)
+}
+
+/// As above. Windows will not overwrite or delete a program that is running, and
+/// this process is usually the one. It can be renamed, so the old one steps aside
+/// under a name that [`remove_replaced`] finds the next time.
+#[cfg(windows)]
+pub fn replace(new: &Path, install: &Path) -> std::io::Result<()> {
+    let dir = install.parent().unwrap_or(Path::new("."));
+    remove_replaced(dir);
+    if !install.exists() {
+        return std::fs::rename(new, install);
+    }
+    let old = dir.join(format!("{REPLACED}{}.exe", std::process::id()));
+    std::fs::rename(install, &old)?;
+    std::fs::rename(new, install).inspect_err(|_| {
+        // Better the old build than none.
+        let _ = std::fs::rename(&old, install);
+    })
+}
+
+#[cfg(windows)]
+const REPLACED: &str = "butai.old-";
+
+/// Delete what [`replace`] moved aside. One that is still running refuses, and
+/// goes another time.
+#[cfg(windows)]
+pub fn remove_replaced(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(REPLACED) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Replace this process with the newly installed butai.
@@ -707,21 +802,61 @@ pub fn restart(install: &Path) -> anyhow::Error {
     anyhow::Error::new(err).context(format!("restart {}", install.display()))
 }
 
+/// As above, where there is no `exec`: run the new butai in this console, wait for
+/// it, and end with its answer. Only returns when it could not be started.
+#[cfg(windows)]
+pub fn restart(install: &Path) -> anyhow::Error {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+    match std::process::Command::new(install).args(std::env::args_os().skip(1)).spawn() {
+        Ok(mut child) => {
+            // Ctrl-C is for the new one. Ending here would give the prompt back to
+            // the shell underneath it. After the spawn, because it is inherited.
+            // SAFETY: no handler, which means "ignore it".
+            unsafe { SetConsoleCtrlHandler(None, 1) };
+            let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+            std::process::exit(code)
+        }
+        Err(e) => anyhow::Error::new(e).context(format!("restart {}", install.display())),
+    }
+}
+
+/// [`restart`] for a daemon, which has no console and nobody to wait for it: start
+/// the new one on its own, with the arguments and environment of this one.
+#[cfg(windows)]
+pub fn restart_detached(install: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+
+    std::process::Command::new(install)
+        .args(std::env::args_os().skip(1))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+        .spawn()
+        .with_context(|| format!("restart {}", install.display()))?;
+    Ok(())
+}
+
 // ── http ─────────────────────────────────────────────────────────────────
 
 /// One agent per call. An update makes a handful of requests, retries
 /// included, and they are minutes apart at best, so a pooled connection would
 /// be closed by the far end long before it were reused.
-fn agent() -> ureq::Agent {
+fn agent(patience: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(60)))
+        .timeout_global(Some(patience))
+        // However large the file, a server that says nothing is not sending it.
+        .timeout_recv_response(Some(Duration::from_secs(60)))
         .user_agent(concat!("butai/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
 }
 
 fn get_string(url: &str) -> Result<String> {
-    let mut resp = agent().get(url).call().with_context(|| format!("GET {url}"))?;
+    let mut resp =
+        agent(Duration::from_secs(60)).get(url).call().with_context(|| format!("GET {url}"))?;
     resp.body_mut()
         .with_config()
         .limit(MAX_DOWNLOAD)
@@ -732,7 +867,8 @@ fn get_string(url: &str) -> Result<String> {
 /// A file rather than JSON. GitHub's link and the mirror ignore the `Accept`;
 /// the API's per-asset link needs it to send the file instead of describing it.
 fn get_bytes(url: &str) -> Result<Vec<u8>> {
-    let mut resp = agent()
+    // Long enough for the 128 MB installer at 1.5 Mbit/s.
+    let mut resp = agent(Duration::from_secs(15 * 60))
         .get(url)
         .header("Accept", "application/octet-stream")
         .call()
@@ -801,11 +937,6 @@ fn worth_retrying(err: &anyhow::Error) -> bool {
         ) => true,
         _ => false,
     }
-}
-
-#[cfg(windows)]
-pub fn restart(_install: &Path) -> anyhow::Error {
-    anyhow::anyhow!("restart butai manually on Windows")
 }
 
 #[cfg(test)]
@@ -1112,8 +1243,9 @@ mod tests {
             Vec::new(),
             flate2::Compression::fast(),
         ));
+        let butai = format!("butai{}", std::env::consts::EXE_SUFFIX);
         for (name, body) in
-            [("README.md", &b"# butai"[..]), ("butai", binary), ("LICENSE", &b"MPL"[..])]
+            [("README.md", &b"# butai"[..]), (butai.as_str(), binary), ("LICENSE", &b"MPL"[..])]
         {
             let mut header = tar::Header::new_gnu();
             header.set_size(body.len() as u64);
@@ -1122,6 +1254,31 @@ mod tests {
             ar.append_data(&mut header, format!("butai-1.1.0-{TARGET}/{name}"), body).unwrap();
         }
         ar.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// Windows will not overwrite a program that is running, which the butai that
+    /// updates itself always is.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_program_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, install) = (dir.path().join("new"), dir.path().join("butai.exe"));
+        let system = std::env::var("SystemRoot").unwrap();
+        std::fs::copy(format!(r"{system}\System32\cmd.exe"), &install).unwrap();
+        let mut running = std::process::Command::new(&install)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::fs::write(&new, "the new one").unwrap();
+        replace(&new, &install).unwrap();
+        assert_eq!(std::fs::read_to_string(&install).unwrap(), "the new one");
+        assert!(running.try_wait().unwrap().is_none(), "and it kept running");
+
+        running.kill().unwrap();
+        running.wait().unwrap();
+        remove_replaced(dir.path());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only the new one is left");
     }
 
     #[test]

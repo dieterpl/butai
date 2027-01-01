@@ -12,6 +12,10 @@ export interface Invite {
   expires_in: number;
   fingerprint: string;
   port: number;
+  /** What `ssh_config` calls this PC. */
+  name: string;
+  /** An entry for `~/.ssh/config` on the other computer. */
+  ssh_config: string;
 }
 
 export interface ServiceStatus {
@@ -19,6 +23,15 @@ export interface ServiceStatus {
   answering: boolean;
   port: number | null;
   paired_keys: number;
+}
+
+/** What `butai --json update --installer` answers. */
+export interface Update {
+  current: string;
+  update_available: boolean;
+  latest: string | null;
+  /** Where the installer is, once it was asked for and not only checked. */
+  installer: string | null;
 }
 
 // A butai started from inside a butai pane would inherit that pane's daemon.
@@ -62,5 +75,8 @@ export function steps(invite: Invite): string {
     ...invite.other_destinations.flatMap((d) => [``, `On the same network, ${d} works too.`]),
     ``,
     `The code works once, for ${minutes} minutes.`,
+    ``,
+    `To type ${invite.name} instead of the address, use "Copy SSH config" and`,
+    `add what it copies to ~/.ssh/config on the other computer.`,
   ].join("\n");
 }

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **1.6.0-dev.14: butai updates itself on Windows.** `butai update` and the question
+  at launch work there, and so does updating a Windows PC from another computer. The
+  desktop app looks for a new version at start and once a day, asks, and installs
+  it. An install from a prerelease follows the prereleases. The
+  versions before this one cannot, so it takes one more installer by hand.
+- **1.6.0-dev.14: an SSH config entry for a Windows PC.** **Connect → Copy SSH
+  config** in the app, the same button beside the pairing code, or `butai service
+  ssh-config`. Added to `~/.ssh/config` on another computer, it lets that one use
+  the PC's name instead of its address, in `ssh` and in the `alt-h` list.
 - **1.6.0-dev.13: BOOTH shows the whole cluster's CPU, RAM, GPU and network.** With
   two or more machines connected, COMPUTE starts with a `cluster` block, in the
   terminal, the browser and the desktop app. CPU is busy threads out of all
@@ -58,6 +67,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **1.6.0-dev.14: the folder picker reaches every drive of a Windows machine.** It
+  opened on `C:\` and had no way to another drive. It now starts at the list of
+  drives, with your own folder on top, and does so for older clients too.
+- **1.6.0-dev.14: `..` in the folder picker works on a Windows machine** from a Mac
+  or Linux client, which took `C:\Users` for a folder with nothing above it.
+- **1.6.0-dev.14: agents installed on Windows after butai started are found**, where
+  the daemon only knew the `PATH` it was started with. So are agents whose
+  installer leaves `PATH` alone, and the `codex.exe` of the Codex desktop app.
+- **1.6.0-dev.14: a chat on Windows is called by its agent** until the agent names
+  it, where it was the whole path of the program.
+- **1.6.0-dev.14: a project on a mapped network drive keeps its drive letter.** It
+  was opened as `\\?\UNC\…`, where `cmd.exe` does not start.
 - **1.6.0-dev.13: the browser client's `info` colour.** It was used by name and
   never defined, so download traffic, a finished agent's mark, the `watch` role
   and numbers in a diff were drawn in the plain text colour.

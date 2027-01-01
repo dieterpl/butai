@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use butai_client::update;
 use clap::{Args, Subcommand};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, ERROR_SUCCESS};
 use windows_sys::Win32::System::Console::FreeConsole;
@@ -139,21 +140,20 @@ pub fn place(socket: &Path) -> Result<PathBuf> {
     let dir = install_dir()?;
     let to = dir.join("butai.exe");
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    remove_old(&dir);
+    update::remove_replaced(&dir);
 
     if !is_placed(&from, &to)? {
         stop_daemon(socket)?;
-        // A program that is running cannot be overwritten, but it can be
-        // renamed out of the way.
-        if to.exists() {
-            let old = dir.join(format!("butai.old-{}.exe", std::process::id()));
-            std::fs::rename(&to, &old).with_context(|| format!("replace {}", to.display()))?;
-        }
         // Whole or not at all: the service restarts as soon as this appears.
         let temp = dir.join("butai.new");
         std::fs::copy(&from, &temp).with_context(|| format!("write {}", temp.display()))?;
-        std::fs::rename(&temp, &to)?;
-        remove_old(&dir);
+        update::replace(&temp, &to).with_context(|| format!("replace {}", to.display()))?;
+        update::remove_replaced(&dir);
+    }
+    // Somebody who installs a prerelease is on the prerelease track, and without
+    // this would never hear of the next one.
+    if update::CURRENT.contains('-') {
+        butai_client::config::Config::adopt_update_channel(update::Channel::Dev).ok();
     }
     edit_path(&dir, true)?;
     Ok(to)
@@ -169,17 +169,20 @@ pub fn place_interrupts(socket: &Path) -> Result<bool> {
 }
 
 fn is_placed(from: &Path, to: &Path) -> Result<bool> {
-    let same_file = to.exists() && from.canonicalize().ok() == to.canonicalize().ok();
-    Ok(same_file || std::fs::read(from)? == std::fs::read(to).unwrap_or_default())
+    if !to.exists() {
+        return Ok(false);
+    }
+    let same_file = from.canonicalize().ok() == to.canonicalize().ok();
+    // The command line updates itself as well, so the app can be the older one.
+    // Putting its copy back would undo that.
+    Ok(same_file || std::fs::read(from)? == std::fs::read(to)? || is_newer(to))
 }
 
-fn remove_old(dir: &Path) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy().starts_with("butai.old-") {
-            // Still running ones refuse, and go next time.
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+/// Whether the butai at `path` is a later version than this one.
+fn is_newer(path: &Path) -> bool {
+    let out = butai_protocol::local::background_command(path).arg("--version").output();
+    let said = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    said.split_whitespace().last().is_some_and(|v| update::newer(v, update::CURRENT))
 }
 
 fn install_dir() -> Result<PathBuf> {

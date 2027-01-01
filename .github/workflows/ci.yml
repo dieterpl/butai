@@ -102,6 +102,10 @@ jobs:
           cargo test -p butai-client --test windows_console
       - name: Windows executable lookup
         run: cargo test -p butai-server windows_resolve_tests
+      - name: Drives in the folder picker
+        run: cargo test -p butai-server core::tests::the_picker_reaches_every_drive_and_comes_back -- --exact
+      - name: Replacing a running program
+        run: cargo test -p butai-update
       - name: Native workspace search
         run: cargo test -p butai-server search::tests
       - name: Native system telemetry

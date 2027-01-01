@@ -3145,8 +3145,8 @@ pub async fn run(
                                             view.flash = Some(format!("{e} — copied it instead"));
                                         }
                                     }
-                                } else if let ListKind::Browse { dir } = &list.kind {
-                                    match browse_step(dir, &choice) {
+                                } else if let ListKind::Browse { dir, parent } = &list.kind {
+                                    match browse_step(dir, parent.as_deref(), &choice) {
                                         BrowseStep::Descend(next) => {
                                             match open_browser(&daemons, &hosts, &view, &next).await
                                             {
@@ -4438,9 +4438,10 @@ enum BrowseStep {
 
 /// Read a chosen row against the directory it was listed from.
 ///
-/// Pure, so the path arithmetic — which is the part that silently opens the
-/// wrong folder — is testable without a filesystem.
-fn browse_step(dir: &str, choice: &str) -> BrowseStep {
+/// There is no path arithmetic here on purpose. The listing may come from a
+/// machine whose paths this one cannot take apart — `G:\work` has no parent and
+/// no `/` on a Mac — so every folder is the one the daemon named.
+fn browse_step(dir: &str, parent: Option<&str>, choice: &str) -> BrowseStep {
     if choice == chrome::BROWSE_OPEN {
         return BrowseStep::OpenHere(dir.to_string());
     }
@@ -4451,14 +4452,9 @@ fn browse_step(dir: &str, choice: &str) -> BrowseStep {
         // Up from the root is the root: there is nowhere above `/`, and
         // producing an empty path would ask the daemon to list the home
         // directory instead, which is not "up".
-        let up = std::path::Path::new(dir).parent().map(|p| p.to_string_lossy().into_owned());
-        return BrowseStep::Descend(
-            up.filter(|p| !p.is_empty()).unwrap_or_else(|| dir.to_string()),
-        );
+        return BrowseStep::Descend(parent.filter(|p| !p.is_empty()).unwrap_or(dir).to_string());
     }
-    let name = choice.strip_suffix('/').unwrap_or(choice);
-    let joined = std::path::Path::new(dir).join(name);
-    BrowseStep::Descend(joined.to_string_lossy().into_owned())
+    BrowseStep::Descend(choice.to_string())
 }
 
 /// List `dir` and build the chooser for it.
@@ -4519,8 +4515,8 @@ fn browse_place(daemons: &[Daemon], hosts: &[Option<String>], view: &View) -> Br
 /// root, `open · 4 agents` for one that is a workspace already — because the
 /// question this list answers is "which of these is my project", and a bare
 /// column of names makes you descend into each to find out. The marks ride on
-/// the label only; [`ListOverlay::values`] keeps the bare `name/` that
-/// [`browse_step`] reads.
+/// the label only; [`ListOverlay::values`] keeps the folder's whole path, which
+/// is what [`browse_step`] reads.
 fn browse_overlay(dto: butai_protocol::api::BrowseDto, place: &BrowsePlace) -> Overlay {
     // The two verbs about *here* lead, then the way out, then what is in it.
     // `[new folder]` sits beside `[open this folder]` because the two are one
@@ -4551,11 +4547,11 @@ fn browse_overlay(dto: butai_protocol::api::BrowseDto, place: &BrowsePlace) -> O
         .flatten()
         .collect();
         items.push(if marks.is_empty() {
-            name.clone()
+            name
         } else {
             format!("{name:<pad$}  {}", marks.join("  "))
         });
-        values.push(name);
+        values.push(e.path.clone());
     }
     // The machine leads, because it is the half of "where" that a path on its
     // own does not say: `/home/me/proj` exists on every machine you have.
@@ -4568,7 +4564,7 @@ fn browse_overlay(dto: butai_protocol::api::BrowseDto, place: &BrowsePlace) -> O
         items,
         values: Some(values),
         sel: 0,
-        kind: ListKind::Browse { dir: dto.path },
+        kind: ListKind::Browse { dir: dto.path, parent: dto.parent },
         meters: None,
         anchor: None,
     })
@@ -16056,38 +16052,57 @@ name = \"terminal\"
 
     /// Where each row of the folder browser leads.
     ///
-    /// Path arithmetic is the part of a file browser that fails silently — it
-    /// opens the wrong folder rather than erroring — so it is a pure function
-    /// with a test rather than three `format!`s in the event loop.
+    /// The part of a file browser that fails silently — it opens the wrong folder
+    /// rather than erroring — so it is a pure function with a test rather than
+    /// three `format!`s in the event loop.
     #[test]
     fn browsing_a_folder_goes_where_the_row_says() {
+        let here = "/home/me/code";
+        let step = |choice| browse_step(here, Some("/home/me"), choice);
         assert_eq!(
-            browse_step("/home/me/code", "proj/"),
-            BrowseStep::Descend("/home/me/code/proj".into())
+            step("/home/me/code/c d"),
+            BrowseStep::Descend("/home/me/code/c d".into()),
+            "a folder is the path the daemon gave for it"
         );
+        assert_eq!(step(chrome::BROWSE_UP), BrowseStep::Descend("/home/me".into()));
+        assert_eq!(step(chrome::BROWSE_OPEN), BrowseStep::OpenHere(here.into()));
         assert_eq!(
-            browse_step("/home/me/code", chrome::BROWSE_UP),
-            BrowseStep::Descend("/home/me".into())
-        );
-        assert_eq!(
-            browse_step("/home/me/code", chrome::BROWSE_OPEN),
-            BrowseStep::OpenHere("/home/me/code".into())
-        );
-        assert_eq!(
-            browse_step("/home/me/code", chrome::BROWSE_NEW),
-            BrowseStep::NewHere("/home/me/code".into()),
+            step(chrome::BROWSE_NEW),
+            BrowseStep::NewHere(here.into()),
             "a new folder is made in the folder on screen, not in its parent"
         );
         // Up from the root is the root. An empty path would ask the daemon for
         // the home directory, which is not "up".
-        assert_eq!(browse_step("/", chrome::BROWSE_UP), BrowseStep::Descend("/".into()));
-        // A directory whose name is `..` or contains a slash cannot be
-        // constructed by the daemon's listing, but the join must still not
-        // escape by concatenation.
+        assert_eq!(browse_step("/", None, chrome::BROWSE_UP), BrowseStep::Descend("/".into()));
+    }
+
+    /// A Windows machine's drives, from a client that does not know what one is.
+    #[test]
+    fn a_windows_drive_is_opened_and_left_again_from_any_machine() {
+        let drives = butai_protocol::api::BrowseDto {
+            path: "/".into(),
+            parent: None,
+            entries: vec![butai_protocol::api::BrowseEntry {
+                name: "G:".into(),
+                path: r"G:\".into(),
+                is_dir: true,
+                git: false,
+            }],
+        };
+        let Overlay::List(list) = browse_overlay(drives, &BrowsePlace::default()) else {
+            panic!("a picker is a list")
+        };
+        assert_eq!(list.items.last().map(String::as_str), Some("G:/"));
+        let drive = list.values.as_ref().and_then(|v| v.last()).unwrap();
+        assert_eq!(browse_step("/", None, drive), BrowseStep::Descend(r"G:\".into()));
         assert_eq!(
-            browse_step("/a/b", "c d/"),
-            BrowseStep::Descend("/a/b/c d".into()),
-            "a name with a space is one component"
+            browse_step("G:/", Some("/"), chrome::BROWSE_UP),
+            BrowseStep::Descend("/".into()),
+            "above a drive are the others"
+        );
+        assert_eq!(
+            browse_step("G:/work", Some(r"G:\"), chrome::BROWSE_UP),
+            BrowseStep::Descend(r"G:\".into())
         );
     }
 
@@ -16121,8 +16136,12 @@ name = \"terminal\"
         );
         // The row and the directory the list carries are the whole contract
         // between this function and the dispatch, so read one against the other.
-        let ListKind::Browse { dir } = &list.kind else { panic!("a picker browses") };
-        assert_eq!(browse_step(dir, &list.items[1]), BrowseStep::NewHere("/home/me/code".into()));
+        let ListKind::Browse { dir, parent } = &list.kind else { panic!("a picker browses") };
+        let step =
+            |row: usize| browse_step(dir, parent.as_deref(), &list.values.as_ref().unwrap()[row]);
+        assert_eq!(step(1), BrowseStep::NewHere("/home/me/code".into()));
+        assert_eq!(step(2), BrowseStep::Descend("/home/me".into()));
+        assert_eq!(step(3), BrowseStep::Descend("/home/me/code/proj".into()));
 
         // The filesystem root has nowhere above it and is still a place to
         // start a project: only `..` goes away with the parent.

@@ -2564,9 +2564,11 @@ pub enum ListKind {
     ///
     /// Carries the directory being listed, because a row means either "descend
     /// from here" or "open here" and neither can be read without knowing where
-    /// "here" is.
+    /// "here" is. And the folder above it, as the machine it is on names it:
+    /// `C:\Users` has no parent to a client that splits paths on `/`.
     Browse {
         dir: String,
+        parent: Option<String>,
     },
     Theme,
     /// A URL on screen. Enter opens it on the machine this client is running

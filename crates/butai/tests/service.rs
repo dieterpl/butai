@@ -120,6 +120,19 @@ fn another_machine_reaches_the_daemon_over_ssh() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    // The entry it offers for another computer's config, read by ssh itself.
+    let mut offer = home.butai();
+    offer.args(["service", "ssh-config"]).env("COMPUTERNAME", "HERCULES");
+    let offer = output_within(offer, Duration::from_secs(40)).unwrap();
+    assert!(offer.status.success(), "{offer:?}");
+    let config = keys.path().join("config");
+    std::fs::write(&config, &offer.stdout).unwrap();
+    let read =
+        Command::new("ssh").arg("-F").arg(&config).args(["-G", "hercules"]).output().unwrap();
+    let read = String::from_utf8_lossy(&read.stdout);
+    assert!(read.lines().any(|l| l == format!("port {port}")), "{read}");
+    assert!(!read.lines().any(|l| l == "hostname hercules"), "an address is given: {read}");
+
     let whoami = r#"BUTAI=x; "$BUTAI" ls >/dev/null 2>&1; exec "$BUTAI" --json whoami"#;
     let patience = Duration::from_secs(40);
     let out = output_within(ssh(keys.path(), &stranger, port, whoami), patience).unwrap();

@@ -981,7 +981,7 @@ impl TerminalPane {
     /// The raw OSC title the application set (independent of the fixed
     /// label), for the agents rail's live activity display.
     pub fn osc_title(&self) -> String {
-        self.emulator.title()
+        chosen_title(self.emulator.title())
     }
 
     /// Full command line of the tty's current foreground process group leader,
@@ -1128,7 +1128,7 @@ impl TerminalPane {
     }
 
     pub fn title(&self) -> String {
-        let osc = self.emulator.title();
+        let osc = self.osc_title();
         let base =
             if self.label_fixed || osc.is_empty() { self.command_label.clone() } else { osc };
         match self.exit_status {
@@ -1143,7 +1143,7 @@ impl TerminalPane {
     /// over the static command label; fall back to the label when the program
     /// hasn't set one yet. This mirrors what the terminal agents rail shows.
     pub fn agent_title(&self) -> String {
-        let osc = self.emulator.title();
+        let osc = self.osc_title();
         let base = if osc.trim().is_empty() { self.command_label.clone() } else { osc };
         match self.exit_status {
             Some(0) => format!("{base} [exited]"),
@@ -1162,6 +1162,20 @@ impl TerminalPane {
 
     pub fn scroll_offset(&self) -> usize {
         self.emulator.scroll_offset()
+    }
+}
+
+/// A title, unless nobody chose it: Windows names a new console after the path of
+/// the program in it, and a chat called `C:\Users\me\…\codex.EXE` says less than one
+/// called `codex`.
+fn chosen_title(title: String) -> String {
+    let t = title.trim().trim_matches('"').to_ascii_lowercase();
+    let on_a_drive = t.as_bytes().get(1..3) == Some(br":\");
+    let program = [".exe", ".cmd", ".bat", ".com"].iter().any(|e| t.ends_with(e));
+    if on_a_drive && program {
+        String::new()
+    } else {
+        title
     }
 }
 
@@ -1225,6 +1239,7 @@ impl Drop for TerminalPane {
 /// so [`child_path`] has to treat the set as a unit rather than as three more
 /// directories. Newest version first, so a machine with several gets the one
 /// most likely to be current.
+#[cfg(unix)]
 fn login_bin_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return (Vec::new(), Vec::new());
@@ -1396,6 +1411,7 @@ fn macos_app_program_in(home: &Path, applications: &[PathBuf], prog: &str) -> Op
 /// probing it on the daemon's inherited `PATH` asks a decade-old node to parse
 /// a file with top-level `await` in it, and the version comes back blank for a
 /// CLI that is installed and working.
+#[cfg(unix)]
 pub(crate) fn child_path() -> Option<std::ffi::OsString> {
     let inherited = std::env::var_os("PATH")?;
     let present: Vec<PathBuf> = std::env::split_paths(&inherited).collect();
@@ -1413,6 +1429,30 @@ pub(crate) fn child_path() -> Option<std::ffi::OsString> {
         return None;
     }
     std::env::join_paths(extra.into_iter().chain(present)).ok()
+}
+
+/// As above, for Windows, where what is missing is usually what was installed
+/// after butai started: a running program keeps the `PATH` it was given. Behind
+/// rather than in front, because that is where Windows puts a user's own folders.
+#[cfg(windows)]
+pub(crate) fn child_path() -> Option<std::ffi::OsString> {
+    let inherited = std::env::var_os("PATH")?;
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&inherited).collect();
+    let before = dirs.len();
+    add_new_dirs(&mut dirs, windows_bin_dirs());
+    if dirs.len() == before {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+/// Append the folders that are not listed yet. Windows paths have no case, and a
+/// `PATH` written by two installers spells the same folder two ways.
+#[cfg(any(windows, test))]
+fn add_new_dirs(dirs: &mut Vec<PathBuf>, more: Vec<PathBuf>) {
+    let key = |p: &Path| p.to_string_lossy().trim_end_matches(['/', '\\']).to_lowercase();
+    let mut seen: std::collections::HashSet<String> = dirs.iter().map(|d| key(d)).collect();
+    dirs.extend(more.into_iter().filter(|d| !d.as_os_str().is_empty() && seen.insert(key(d))));
 }
 
 /// Whether `prog` resolves against the current `PATH`.
@@ -2161,13 +2201,18 @@ fn is_executable_file(p: &Path) -> bool {
 /// Windows executable lookup includes npm's .cmd launchers via PATHEXT.
 #[cfg(windows)]
 pub(crate) fn windows_program(prog: &str) -> Option<PathBuf> {
+    if Path::new(prog).components().count() > 1 {
+        return windows_program_in(prog, vec![PathBuf::new()]);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    windows_program_in(prog, std::env::split_paths(&path).collect())
+        .or_else(|| windows_program_in(prog, windows_bin_dirs()))
+}
+
+#[cfg(windows)]
+fn windows_program_in(prog: &str, dirs: Vec<PathBuf>) -> Option<PathBuf> {
     let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
     let program = Path::new(prog);
-    let dirs: Vec<PathBuf> = if program.components().count() > 1 {
-        vec![PathBuf::new()]
-    } else {
-        std::env::split_paths(&std::env::var_os("PATH")?).collect()
-    };
     for dir in dirs {
         let base = dir.join(program);
         // npm writes an extensionless Unix shim alongside its .cmd wrapper.
@@ -2185,6 +2230,104 @@ pub(crate) fn windows_program(prog: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Where programs are on Windows that the daemon's own `PATH` may not name: the
+/// `PATH` a terminal opened now would get, then the folders agents install to.
+#[cfg(windows)]
+fn windows_bin_dirs() -> Vec<PathBuf> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    const MACHINE: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    let mut dirs = Vec::new();
+    for (root, key) in [(HKEY_LOCAL_MACHINE, MACHINE), (HKEY_CURRENT_USER, "Environment")] {
+        let path = registry_text(root, key, "Path").unwrap_or_default();
+        add_new_dirs(&mut dirs, std::env::split_paths(&path).collect());
+    }
+    let known = agent_dirs(
+        std::env::home_dir().as_deref(),
+        var("APPDATA").as_deref(),
+        var("LOCALAPPDATA").as_deref(),
+    );
+    add_new_dirs(&mut dirs, known);
+    dirs
+}
+
+/// The folders agents and the package managers that carry them install to on
+/// Windows. Not every installer puts its own on `PATH`.
+#[cfg(any(windows, test))]
+fn agent_dirs(home: Option<&Path>, roaming: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
+    let under = |base: Option<&Path>, dirs: &[&str]| -> Vec<PathBuf> {
+        base.map(|b| dirs.iter().map(|d| b.join(d)).collect()).unwrap_or_default()
+    };
+    let mut dirs =
+        under(home, &[".local/bin", ".opencode/bin", ".cargo/bin", ".bun/bin", "scoop/shims"]);
+    dirs.extend(under(roaming, &["npm"]));
+    dirs.extend(under(
+        local,
+        &["Programs/OpenAI/Codex/bin", "Microsoft/WinGet/Links", "pnpm", "Volta/bin"],
+    ));
+    dirs.retain(|d| d.is_dir());
+    dirs
+}
+
+/// A text value from the registry, with the `%NAME%`s in it filled in.
+#[cfg(windows)]
+fn registry_text(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    key: &str,
+    value: &str,
+) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (key, value) = (wide(key), wide(value));
+    let mut bytes = 0u32;
+    let mut text: Vec<u16> = Vec::new();
+    // Once for the size, then again for the text. The first answer does not count
+    // what the `%NAME%`s grow to, so a second "too small" is believed as well.
+    for _ in 0..3 {
+        // SAFETY: NUL-terminated names, and a buffer as long as `bytes` says.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                if text.is_empty() { std::ptr::null_mut() } else { text.as_mut_ptr().cast() },
+                &mut bytes,
+            )
+        };
+        match status {
+            0 if !text.is_empty() => {
+                let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+                return Some(std::ffi::OsString::from_wide(&text[..end]));
+            }
+            0 | windows_sys::Win32::Foundation::ERROR_MORE_DATA => {
+                text = vec![0; (bytes as usize).div_ceil(2) + 1];
+                bytes = (text.len() * 2) as u32;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The `codex.exe` the Codex desktop app runs. The Store keeps the app's own copy
+/// where nothing else may start it, so the app puts one here, on some versions in
+/// a folder named after the build. It is on no `PATH`.
+#[cfg(any(windows, test))]
+fn windows_codex_app_program_in(local_appdata: Option<&Path>) -> Option<PathBuf> {
+    let bin = local_appdata?.join("OpenAI/Codex/bin");
+    let builds = std::fs::read_dir(&bin).ok()?.flatten();
+    // A name with a dot in front is a copy that was still being made.
+    let builds = builds.filter(|e| !e.file_name().to_string_lossy().starts_with('.'));
+    let newest = builds
+        .map(|e| e.path().join("codex.exe"))
+        .filter(|p| is_executable_file(p))
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok());
+    Some(bin.join("codex.exe")).filter(|p| is_executable_file(p)).or(newest)
 }
 
 /// OpenCode's Windows installers do not necessarily expose their executable
@@ -2237,8 +2380,14 @@ impl TerminalPane {
 
 #[cfg(windows)]
 pub(crate) fn resolve_program(prog: &str) -> String {
-    let fallback =
-        || (prog.eq_ignore_ascii_case("opencode")).then(windows_opencode_program).flatten();
+    let fallback = || match prog.to_ascii_lowercase().as_str() {
+        "opencode" => windows_opencode_program(),
+        "codex" => {
+            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+            windows_codex_app_program_in(local.as_deref())
+        }
+        _ => None,
+    };
     windows_program(prog)
         .or_else(fallback)
         .map(|p| p.to_string_lossy().into_owned())
@@ -2320,12 +2469,53 @@ mod windows_resolve_tests {
         // as the same file even though Path's string comparison does not.
         assert_eq!(resolved.canonicalize().unwrap(), wrapper.canonicalize().unwrap());
     }
+
+    /// The daemon was started before Codex was installed, so its `PATH` cannot
+    /// name it, and the pane it starts has to find what Codex needs as well.
+    #[test]
+    fn an_agent_installed_since_the_daemon_started_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let npm = dir.path().join("npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::write(npm.join("late-agent.cmd"), "@echo off\r\n").unwrap();
+        let _guard = EnvGuard::set(&[
+            ("PATH", r"C:\Windows\System32"),
+            ("PATHEXT", ".EXE;.CMD"),
+            ("APPDATA", dir.path().to_str().unwrap()),
+        ]);
+        let found = PathBuf::from(resolve_program("late-agent"));
+        assert_eq!(found.parent(), Some(npm.as_path()));
+        let path = child_path().expect("its folder is added");
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(dirs[0], Path::new(r"C:\Windows\System32"), "what was there stays first");
+        assert!(dirs.contains(&npm));
+    }
+
+    #[test]
+    fn the_registry_path_is_read_with_its_variables_filled_in() {
+        use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+        let key = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+        let path = registry_text(HKEY_LOCAL_MACHINE, key, "Path").expect("every Windows has one");
+        let path = path.to_string_lossy().to_lowercase();
+        assert!(path.contains(r"\system32") && !path.contains("%systemroot%"), "{path}");
+        assert_eq!(registry_text(HKEY_LOCAL_MACHINE, key, "butai-no-such-value"), None);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::sync::mpsc::unbounded_channel;
+
+    #[test]
+    fn a_console_named_after_its_program_has_no_title_of_its_own() {
+        for path in [r"C:\Users\me\AppData\Local\codex.EXE", r"C:\Windows\System32\cmd.exe"] {
+            assert_eq!(chosen_title(path.into()), "", "{path}");
+        }
+        for title in ["fix codex.exe", r"C:\proj", "✳ Lamp schedule", "/usr/bin/codex", ""] {
+            assert_eq!(chosen_title(title.into()), title);
+        }
+    }
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
@@ -3424,6 +3614,46 @@ mod resolve_tests {
             Some(native),
             "the explicit CLI install takes precedence over the desktop sidecar"
         );
+    }
+
+    /// Both places the Codex app has kept its program in, and never a copy it had
+    /// not finished making.
+    #[test]
+    fn the_codex_windows_app_is_found_without_a_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("OpenAI/Codex/bin");
+        assert_eq!(windows_codex_app_program_in(Some(tmp.path())), None);
+        executable(&bin.join(".staging-1/codex.exe"));
+        assert_eq!(windows_codex_app_program_in(Some(tmp.path())), None, "still being copied");
+
+        let old = bin.join("27d6a192e9c98618/codex.exe");
+        let new = bin.join("00aa11bb22cc33dd/codex.exe");
+        executable(&old);
+        executable(&new);
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(long_ago).unwrap();
+        assert_eq!(windows_codex_app_program_in(Some(tmp.path())), Some(new), "the newest build");
+
+        let plain = bin.join("codex.exe");
+        executable(&plain);
+        assert_eq!(windows_codex_app_program_in(Some(tmp.path())), Some(plain));
+    }
+
+    #[test]
+    fn windows_install_folders_are_listed_once_and_only_when_there() {
+        let tmp = fake_home(&[".local/bin", "roaming/npm", "local/Programs/OpenAI/Codex/bin"]);
+        let at = |d: &str| tmp.path().join(d);
+        let found = agent_dirs(Some(tmp.path()), Some(&at("roaming")), Some(&at("local")));
+        assert_eq!(
+            found,
+            [at(".local/bin"), at("roaming/npm"), at("local/Programs/OpenAI/Codex/bin")]
+        );
+        let mut dirs = vec![PathBuf::from(r"C:\Windows\system32")];
+        add_new_dirs(
+            &mut dirs,
+            [r"C:\WINDOWS\System32\", r"C:\Tools", r"c:\tools", ""].map(PathBuf::from).to_vec(),
+        );
+        assert_eq!(dirs, [r"C:\Windows\system32", r"C:\Tools"].map(PathBuf::from));
     }
 
     #[test]

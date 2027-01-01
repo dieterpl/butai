@@ -727,6 +727,7 @@ the socket again, or on Windows the named pipe that stands in for it.
 ```powershell
 butai service install [--port <PORT>] [--at-boot]
 butai service pair
+butai service ssh-config
 butai service status
 butai service uninstall [--all]
 ```
@@ -734,7 +735,9 @@ butai service uninstall [--all]
 Windows only: keeps butai running in the background and lets your other computers
 connect to it over SSH. `install` and `pair` print an address and a one-time code;
 with `--json`, `{destination, other_destinations, command, code, expires_in,
-fingerprint, port}`. `status --json` is `{installed, answering, port,
+fingerprint, port, name, ssh_config}`. `ssh-config` prints an entry for the other
+computer's `~/.ssh/config`, so it can use this one's name instead of the address;
+with `--json`, `{name, ssh_config}`. `status --json` is `{installed, answering, port,
 paired_keys}`. `uninstall --all` removes `butai.exe` and its `PATH` entry too. On
 Linux and macOS the machine's own SSH server does this job, and `install` says so.
 See [windows.md](windows.md#from-your-other-computers).

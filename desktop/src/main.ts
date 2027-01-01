@@ -6,12 +6,13 @@
 // projects.
 
 import { app, BrowserWindow, clipboard, dialog, Menu, nativeTheme, shell } from "electron";
-import { existsSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { useTransport } from "../../web/server/transport.ts";
-import { Butai, steps, type Invite, type ServiceStatus } from "./butai.ts";
+import { Butai, steps, type Invite, type ServiceStatus, type Update } from "./butai.ts";
 import { nodeTransport } from "./node-transport.ts";
 import { COOKIE, serve } from "./serve.ts";
 
@@ -20,6 +21,8 @@ const WINDOWS = process.platform === "win32";
 
 const resources = app.isPackaged ? process.resourcesPath : join(dirname(fileURLToPath(import.meta.url)), "..");
 let butai = new Butai(process.env.BUTAI_BIN ?? (WINDOWS ? join(resources, "bin", "butai.exe") : "butai"));
+/** The one this app came with, whose version is therefore the app's. */
+const bundled = butai;
 let window: BrowserWindow | undefined;
 
 if (!app.requestSingleInstanceLock()) {
@@ -71,7 +74,11 @@ async function start(): Promise<void> {
   Menu.setApplicationMenu(menu());
   await window.loadURL(served.url);
 
-  if (WINDOWS && app.isPackaged) await offerRemoteAccess();
+  if (WINDOWS && app.isPackaged) {
+    await offerRemoteAccess();
+    void lookForUpdate(false);
+    setInterval(() => void lookForUpdate(false), 24 * 60 * 60 * 1000);
+  }
 }
 
 /** Links go to the real browser. Nothing but butai is ever shown in here. */
@@ -109,7 +116,15 @@ function menu(): Menu {
             label: "Connect",
             submenu: [
               { label: "Connect another computer…", click: () => void connectAnother() },
+              { label: "Copy SSH config", click: () => void copySshConfig() },
               { label: "Turn off remote access…", click: () => void turnOff() },
+            ],
+          },
+          {
+            label: "Update",
+            submenu: [
+              { label: "Check for updates…", click: () => void lookForUpdate(true) },
+              { label: `This is butai ${app.getVersion()}`, enabled: false },
             ],
           },
         ]
@@ -134,7 +149,9 @@ function menu(): Menu {
 /** Put `butai.exe` in place, asking first if that interrupts anything. */
 async function installCommandLine(): Promise<void> {
   const { interrupts } = await butai.json<{ interrupts: boolean }>(["service", "place", "--check"]);
-  if (interrupts) {
+  const agreed = existsSync(agreedToUpdate());
+  rmSync(agreedToUpdate(), { force: true });
+  if (interrupts && !agreed) {
     const { response } = await dialog.showMessageBox({
       type: "question",
       title: "butai",
@@ -149,6 +166,63 @@ async function installCommandLine(): Promise<void> {
   }
   const { path } = await butai.json<{ path: string }>(["service", "place"]);
   butai = new Butai(path);
+}
+
+// ── Windows: a newer version of all of it ───────────────────────────────────
+
+/** Left by the version that asked, for the one that starts after it. */
+const agreedToUpdate = () => join(app.getPath("userData"), "update-agreed");
+let updating = false;
+
+/** Offer a newer release, and install it. Says nothing else unless `asked` to. */
+async function lookForUpdate(asked: boolean): Promise<void> {
+  if (updating || !window) return;
+  updating = true;
+  let tell = asked;
+  try {
+    const find = ["update", "--installer"];
+    const found = await bundled.json<Update>([...find, "--check", ...(asked ? [] : ["--unasked"])]);
+    if (!found.update_available) {
+      if (asked) {
+        await dialog.showMessageBox(window, {
+          type: "info",
+          title: "butai",
+          message: "You have the newest butai",
+          detail: `This is ${found.current}.`,
+          buttons: ["OK"],
+        });
+      }
+      return;
+    }
+    const { response } = await dialog.showMessageBox(window, {
+      type: "question",
+      title: "butai",
+      message: `butai ${found.latest} is available`,
+      detail:
+        `You have ${found.current}. butai downloads the new one (about 130 MB), closes, and opens ` +
+        "again. Your projects come back, but agents and commands that are running then are stopped.",
+      buttons: ["Update", "Later"],
+      cancelId: 1,
+    });
+    if (response === 1) return;
+    tell = true;
+
+    window.setProgressBar(2); // moving, with no end in sight
+    const { installer } = await bundled.json<Update>(find);
+    if (!installer) return;
+    writeFileSync(agreedToUpdate(), "");
+    // What electron-builder's installer takes for "replace, silently, and start
+    // it again". It waits for this app to be gone.
+    spawn(installer, ["--updated", "/S", "--force-run"], { detached: true, stdio: "ignore" }).unref();
+    app.quit();
+  } catch (e) {
+    // Being offline is not news. Somebody who asked, or said yes, is told.
+    if (tell) failed("butai could not be updated", e);
+    else console.error(e);
+  } finally {
+    window?.setProgressBar(-1);
+    updating = false;
+  }
 }
 
 const asked = () => join(app.getPath("userData"), "remote-access-asked");
@@ -194,6 +268,25 @@ async function connectAnother(): Promise<void> {
   }
 }
 
+/** For a computer that is connected already, so without making a code. */
+async function copySshConfig(): Promise<void> {
+  try {
+    const { name, ssh_config } = await butai.json<Pick<Invite, "name" | "ssh_config">>(["service", "ssh-config"]);
+    clipboard.writeText(ssh_config);
+    await dialog.showMessageBox(window!, {
+      type: "info",
+      title: "butai",
+      message: "Copied",
+      detail:
+        `Add this to ~/.ssh/config on the other computer. ` +
+        `Then "ssh ${name}" works there, and Alt+H in butai lists ${name}.\n\n${ssh_config}`,
+      buttons: ["OK"],
+    });
+  } catch (e) {
+    failed("Could not copy the SSH config", e);
+  }
+}
+
 async function turnOff(): Promise<void> {
   const { response } = await dialog.showMessageBox(window!, {
     type: "question",
@@ -220,13 +313,12 @@ async function show(invite: Invite): Promise<void> {
     title: "butai",
     message: "Connect another computer",
     detail: steps(invite),
-    buttons: ["Done", "Copy command"],
+    buttons: ["Done", "Copy command", "Copy SSH config"],
     cancelId: 0,
   });
-  if (response === 1) {
-    clipboard.writeText(invite.command);
-    await show(invite);
-  }
+  if (response === 0) return;
+  clipboard.writeText(response === 1 ? invite.command : invite.ssh_config);
+  await show(invite);
 }
 
 function failed(message: string, e: unknown): void {

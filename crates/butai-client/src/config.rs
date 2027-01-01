@@ -690,6 +690,25 @@ impl Config {
         Self::save_update_channel_at(&Self::path(), channel)
     }
 
+    /// Follow `channel`, unless the file already says which one.
+    pub fn adopt_update_channel(channel: crate::update::Channel) -> std::io::Result<()> {
+        Self::adopt_update_channel_at(&Self::path(), channel)
+    }
+
+    /// [`adopt_update_channel`](Self::adopt_update_channel) against an explicit
+    /// path (tests).
+    pub fn adopt_update_channel_at(
+        path: &Path,
+        channel: crate::update::Channel,
+    ) -> std::io::Result<()> {
+        edit_config(path, |doc| {
+            let update = table(doc, "update");
+            if update.get("channel").is_none() {
+                update["channel"] = toml_edit::value(channel.as_str());
+            }
+        })
+    }
+
     /// [`save_update_channel`](Self::save_update_channel) against an explicit
     /// path.
     pub fn save_update_channel_at(
@@ -1129,6 +1148,20 @@ mod tests {
         let err = toml::from_str::<Config>("[update]\nchannel = \"beta\"\n").unwrap_err();
         let err = err.to_string();
         assert!(err.contains("stable") && err.contains("dev"), "{err}");
+    }
+
+    #[test]
+    fn a_channel_is_adopted_only_where_none_was_chosen() {
+        use crate::update::Channel;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[update]\ncheck = true\n").unwrap();
+        Config::adopt_update_channel_at(&path, Channel::Dev).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("channel = \"dev\"") && text.contains("check = true"), "{text}");
+        Config::save_update_channel_at(&path, Channel::Stable).unwrap();
+        Config::adopt_update_channel_at(&path, Channel::Dev).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("channel = \"stable\""));
     }
 
     #[test]

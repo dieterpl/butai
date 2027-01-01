@@ -3093,14 +3093,11 @@ impl ServerCore {
                 tokio::task::spawn_blocking(move || {
                     // Open in the requested directory, else the daemon's cwd.
                     let cwd = match path.as_deref().filter(|p| !p.is_empty()) {
-                        Some(p) => {
-                            let dir = PathBuf::from(p);
-                            if dir.is_dir() {
-                                Ok(canonical(dir))
-                            } else {
-                                Err(format!("not a directory: {p}"))
-                            }
-                        }
+                        Some(p) => match named_folder(p) {
+                            Some(dir) if dir.is_dir() => Ok(canonical(dir)),
+                            Some(_) => Err(format!("not a directory: {p}")),
+                            None => Err(CHOOSE_A_DRIVE.into()),
+                        },
                         None => Ok(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))),
                     };
                     let _ = tx.send(Event::NewWorkspaceResolved { name, cwd, reply });
@@ -5836,16 +5833,28 @@ fn build_stack_dtos(containers: &[crate::workbench::Container]) -> Vec<StackDto>
 }
 
 /// A directory by its one real name, or as it was given when it has none.
+#[cfg(not(windows))]
+fn canonical(dir: PathBuf) -> PathBuf {
+    dir.canonicalize().unwrap_or(dir)
+}
+
+/// As above. The real name of a mapped network drive is `\\?\UNC\…`, where
+/// `cmd.exe` will not start, and some virtual drives have no real name at all.
+/// Those keep the drive letter they were reached by.
+#[cfg(windows)]
 fn canonical(dir: PathBuf) -> PathBuf {
     match dir.canonicalize() {
-        Ok(real) => real.to_str().and_then(without_verbatim).map(PathBuf::from).unwrap_or(real),
-        Err(_) => dir,
+        Ok(real) if !real.to_string_lossy().starts_with(r"\\?\UNC\") => {
+            real.to_str().and_then(without_verbatim).map(PathBuf::from).unwrap_or(real)
+        }
+        _ => std::path::absolute(&dir).unwrap_or(dir),
     }
 }
 
 /// `C:\proj` for the `\\?\C:\proj` that Windows calls it. They are the same folder,
 /// but `cmd.exe` takes the long form for a network path, refuses to start in it
 /// and opens in `C:\Windows` instead.
+#[cfg(any(windows, test))]
 fn without_verbatim(path: &str) -> Option<&str> {
     let plain = path.strip_prefix(r"\\?\")?;
     // Only a drive path means the same without it, and only while it is short
@@ -5853,15 +5862,86 @@ fn without_verbatim(path: &str) -> Option<&str> {
     (plain.as_bytes().get(1) == Some(&b':') && plain.len() < 260).then_some(plain)
 }
 
-/// List a host directory for the folder picker. `None`/empty defaults to the
-/// user's home directory (falling back to `/`). Directories are listed first.
+/// The folder a client means by `path`, or `None` for the list of drives, which
+/// is what Windows has where other systems have `/`.
+fn named_folder(path: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    return windows_folder(path).map(PathBuf::from);
+    #[cfg(not(windows))]
+    Some(PathBuf::from(path))
+}
+
+/// Read a path the way a folder picker on any system writes it. One on a Mac
+/// joins with `/` and knows nothing of drives, so choosing `G:` from the list of
+/// them comes back as `/G:`.
+#[cfg(any(windows, test))]
+fn windows_folder(path: &str) -> Option<String> {
+    let on_a_drive = |p: &str| {
+        let p = p.as_bytes();
+        p.first().is_some_and(u8::is_ascii_alphabetic) && p.get(1) == Some(&b':')
+    };
+    let path = path.strip_prefix(['/', '\\']).filter(|p| on_a_drive(p)).unwrap_or(path);
+    match path {
+        "" | "/" | "\\" => None,
+        // On its own, `G:` is wherever that drive was last used.
+        p if p.len() == 2 && on_a_drive(p) => Some(format!("{p}\\")),
+        p => Some(p.to_string()),
+    }
+}
+
+/// What opening or making a folder among the drives themselves is answered with.
+const CHOOSE_A_DRIVE: &str = "choose a drive first";
+
+/// The top of the folder picker on Windows: your own folder, then every drive.
+///
+/// Only the letters are asked for. Looking into each would wait for a network
+/// drive that is not there, so that is left for when Windows will not say.
+#[cfg(windows)]
+fn browse_drives() -> BrowseDto {
+    // SAFETY: no arguments, and the answer is a plain bit mask, 0 for a failure.
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    let drives = ('A'..='Z').enumerate().filter(|(i, d)| match mask {
+        0 => Path::new(&format!("{d}:\\")).exists(),
+        mask => mask & (1 << i) != 0,
+    });
+    let home = dirs_home().map(|h| h.to_string_lossy().into_owned());
+    let folder = |name: String, path: String| BrowseEntry { name, path, is_dir: true, git: false };
+    BrowseDto {
+        path: "/".into(),
+        parent: None,
+        entries: home
+            .map(|h| folder(h.replace('\\', "/"), h))
+            .into_iter()
+            .chain(drives.map(|(_, d)| folder(format!("{d}:"), format!("{d}:\\"))))
+            .collect(),
+    }
+}
+
+/// Where the folder picker opens when nobody said where: the home directory, or
+/// on Windows the list of drives, which has it on top.
+fn browse_start() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    Some(dirs_home().unwrap_or_else(|| PathBuf::from("/")))
+}
+
+/// List a host directory for the folder picker, [`browse_start`] when there is no
+/// `path`. Directories are listed first.
 // `Err` is the reply itself; see `build_tree`.
 #[allow(clippy::result_large_err)]
 fn build_browse(path: Option<&str>) -> Result<BrowseDto, ApiReply> {
     let dir = match path.filter(|p| !p.is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => dirs_home().unwrap_or_else(|| PathBuf::from("/")),
+        Some(p) => named_folder(p),
+        None => browse_start(),
     };
+    #[cfg(windows)]
+    let Some(dir) = dir
+    else {
+        return Ok(browse_drives());
+    };
+    #[cfg(not(windows))]
+    let dir = dir.unwrap_or_else(|| PathBuf::from("/"));
     let dir = canonical(dir);
     let rd = std::fs::read_dir(&dir)
         .map_err(|e| ApiReply::BadRequest(format!("{}: {e}", dir.display())))?;
@@ -5885,11 +5965,17 @@ fn build_browse(path: Option<&str>) -> Result<BrowseDto, ApiReply> {
     entries.sort_by(|a, b| {
         b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    Ok(BrowseDto {
-        path: dir.to_string_lossy().into_owned(),
-        parent: dir.parent().map(|p| p.to_string_lossy().into_owned()),
-        entries,
-    })
+    let parent = dir.parent().map(|p| p.to_string_lossy().into_owned());
+    let path = dir.to_string_lossy().into_owned();
+    // Above a drive is the list of drives. And a client before 1.6 works out the
+    // folder above by itself, on a Mac from the slashes, which Windows takes too.
+    // A path too long for that keeps the one form Windows has for it.
+    #[cfg(windows)]
+    let (path, parent) = (
+        if path.starts_with(r"\\?\") { path } else { path.replace('\\', "/") },
+        parent.or_else(|| Some("/".into())),
+    );
+    Ok(BrowseDto { path, parent, entries })
 }
 
 /// Create one directory under `parent`, then list it so the folder picker can
@@ -5899,13 +5985,15 @@ fn build_browse(path: Option<&str>) -> Result<BrowseDto, ApiReply> {
 #[allow(clippy::result_large_err)]
 fn make_dir(parent: Option<&str>, name: &str) -> Result<BrowseDto, ApiReply> {
     let name = name.trim();
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+    let separates = |c: char| c == '/' || c == '\0' || (cfg!(windows) && matches!(c, '\\' | ':'));
+    if name.is_empty() || name == "." || name == ".." || name.contains(separates) {
         return Err(ApiReply::BadRequest(format!("bad folder name: {name:?}")));
     }
     let base = match parent.filter(|p| !p.is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => dirs_home().unwrap_or_else(|| PathBuf::from("/")),
+        Some(p) => named_folder(p),
+        None => browse_start(),
     };
+    let Some(base) = base else { return Err(ApiReply::BadRequest(CHOOSE_A_DRIVE.into())) };
     if !base.is_dir() {
         return Err(ApiReply::BadRequest(format!("not a directory: {}", base.display())));
     }
@@ -5919,9 +6007,9 @@ fn make_dir(parent: Option<&str>, name: &str) -> Result<BrowseDto, ApiReply> {
     build_browse(Some(&dir.to_string_lossy()))
 }
 
-/// The user's home directory from `$HOME` (no external crate).
+/// The user's home directory: `$HOME`, or on Windows the user's profile.
 fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+    std::env::home_dir().filter(|h| !h.as_os_str().is_empty())
 }
 
 /// Resolve a client-supplied relative path against a workspace root, refusing
@@ -5973,6 +6061,45 @@ mod tests {
         assert_eq!(without_verbatim(r"C:\proj"), None);
         assert_eq!(without_verbatim("/home/me"), None);
         assert_eq!(without_verbatim(&format!(r"\\?\C:\{}", "a".repeat(300))), None);
+    }
+
+    /// Every spelling of a drive a folder picker can send, from any system.
+    #[test]
+    fn a_windows_drive_is_found_however_the_picker_writes_it() {
+        for drives in ["", "/", "\\"] {
+            assert_eq!(windows_folder(drives), None, "{drives:?} is the list of drives");
+        }
+        for (sent, meant) in [
+            ("G:", r"G:\"),
+            ("/G:", r"G:\"),
+            (r"G:\", r"G:\"),
+            (r"\G:\", r"G:\"),
+            ("G:/work/app", "G:/work/app"),
+            ("/C:/Users/me", "C:/Users/me"),
+            (r"\\nas\share", r"\\nas\share"),
+            (r"C:\Users\me", r"C:\Users\me"),
+        ] {
+            assert_eq!(windows_folder(sent).as_deref(), Some(meant), "{sent}");
+        }
+    }
+
+    /// From the list of drives into one, into a folder on it, and back out.
+    #[cfg(windows)]
+    #[test]
+    fn the_picker_reaches_every_drive_and_comes_back() {
+        let top = build_browse(None).unwrap_or_else(|_| panic!("the list of drives"));
+        assert_eq!((top.path.as_str(), top.parent.as_deref()), ("/", None));
+        let c = top.entries.iter().find(|e| e.name == "C:").expect("drive C");
+        assert_eq!(c.path, r"C:\");
+
+        let c = build_browse(Some(&format!("/{}", c.name))).unwrap_or_else(|_| panic!("drive C"));
+        assert_eq!((c.path.as_str(), c.parent.as_deref()), ("C:/", Some("/")));
+        let windows = c.entries.iter().find(|e| e.name.eq_ignore_ascii_case("windows")).unwrap();
+        let inside = build_browse(Some(&windows.path)).unwrap_or_else(|_| panic!("C:/Windows"));
+        assert_eq!(inside.parent.as_deref(), Some(r"C:\"));
+
+        assert!(make_dir(Some("/"), "x").is_err(), "a folder is made on a drive");
+        assert!(make_dir(Some("C:/"), r"D:\x").is_err(), "and nowhere but where it says");
     }
 
     /// A chat's role and labels are written into `session.json` and read back,

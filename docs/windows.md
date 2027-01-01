@@ -14,6 +14,22 @@ whole machine:
 The installer is not signed, so Windows SmartScreen says it does not recognise
 it: **More info → Run anyway**.
 
+## Updates
+
+The app looks for a newer version when it starts and once a day, and asks before
+it does anything. **Update → Check for updates…** asks now. It downloads the new
+installer, checks it against the release's checksum, closes, and opens again.
+
+`butai.exe` updates itself as on Linux and macOS: it asks when you open the
+terminal client, or run `butai update`. To update the PC from another computer, set
+`allow_remote = true` under `[update]` in the PC's config, then use the update row
+of that machine under SETTINGS → MACHINES.
+
+Whichever comes first, neither puts an older `butai.exe` back. An install from a
+prerelease follows the prereleases; `[update] channel` in
+`%USERPROFILE%\.butai\config.toml` changes that, and `check = false` turns the
+asking off.
+
 ## From your other computers
 
 The first start asks whether to use this PC from your other computers. Say yes,
@@ -29,12 +45,15 @@ can start with `alt-h`: it asks for the fingerprint and the code itself. The PC
 needs no OpenSSH server, and the other computer needs no new version of butai.
 
 **Connect → Connect another computer…** in the app makes a code for the next one.
-The same from a terminal:
+**Connect → Copy SSH config** copies an entry for `~/.ssh/config` on the other
+computer, which can then use the PC's name instead of the address, in `ssh` and in
+the `alt-h` list. The same from a terminal:
 
 | | |
 | --- | --- |
 | `butai service install` | turn it on. `--at-boot` also runs it while nobody is signed in; Windows asks for your account password once, not your PIN |
 | `butai service pair` | a new code |
+| `butai service ssh-config` | print that entry |
 | `butai service status` | whether it is installed and answering |
 | `butai service uninstall` | turn it off |
 
@@ -52,7 +71,12 @@ is the SSH key the other computer offered, as a line in
 computer out. The log is `service.log` in `%USERPROFILE%\.butai\logs`.
 
 Programs started this way with `--at-boot` have no desktop: a window an agent
-opens is not shown. Sign in to your agents once at the PC first.
+opens is not shown. Sign in to your agents once at the PC first. Drives that
+Windows connects when you sign in, such as network drives and Google Drive, are
+not there either.
+
+The folder picker starts at the list of drives, with your own folder on top. `..`
+in a drive leads back to it.
 
 ## The terminal client
 
@@ -81,8 +105,7 @@ The release workflow builds `x86_64-pc-windows-msvc` natively and packages a
 SHA256SUMS entry, and adds the installation directory to the user's PATH. It
 accepts `-Version` and `-InstallDir`, or `BUTAI_VERSION` and `BUTAI_INSTALL_DIR`.
 Windows assets become available when a release containing this port is cut.
-`scripts/desktop.sh` builds the installer. For manual upgrades, run `butai kill-server`, close all clients, then replace
-`butai.exe`; saved workspaces return when the daemon starts again.
+`scripts/desktop.sh` builds the installer.
 
 ## Display compatibility
 
@@ -116,7 +139,11 @@ default_shell = "pwsh.exe"
 
 Process commands use `/D /C` with a temporary batch file for cmd,
 `-EncodedCommand` for PowerShell, and `-c` for Unix-style shells. Write `.butai.toml` commands for the configured shell.
-Agent lookup respects `PATHEXT`, including npm's `.cmd` wrappers. Batch agents
+Agent lookup respects `PATHEXT`, including npm's `.cmd` wrappers. It searches the
+daemon's `PATH`, then `PATH` as Windows has it now, so an agent installed while
+butai runs is found without a restart, then the folders agents install to. The
+`codex.exe` inside the Codex desktop app is found too. One installed inside WSL is
+not: it is a Linux program, and needs butai inside WSL. Batch agents
 launch through Windows PowerShell so their paths and arguments survive quoting.
 
 ## Local transport and remote hosts
@@ -146,15 +173,13 @@ allow_remote = true
 Run `:reload-config` on that server's tab, then use `:update` there or select
 the server's update action under SETTINGS → MACHINES. The server downloads
 its own platform's release, verifies its checksum and restarts; connected
-clients detach and saved workspaces return. This works independently of the
-Windows client's local self-update limitation. Only published releases appear
+clients detach and saved workspaces return. Only published releases appear
 in the updater; CI artifacts do not. Use `channel = "stable"` to follow stable
 releases instead of betas.
 
 ## Current limits
 
 - Content search skips binary files and files larger than 1 MiB.
-- In-place self-update is disabled on Windows; install new releases manually.
 - CPU and RAM telemetry use Windows APIs. Network, disk, swap and temperature
   samplers that use `/proc` or Mach are unavailable on Windows.
 - Shell rows keep their shell label because ConPTY has no Unix foreground

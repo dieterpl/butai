@@ -53,6 +53,9 @@ pub enum ServiceCmd {
     },
     /// Show a one-time code that lets another computer in
     Pair,
+    /// Print the entry for ~/.ssh/config on another computer, which then
+    /// reaches this one by name
+    SshConfig,
     /// Say whether the service is installed and answering
     Status,
     /// Put this butai.exe where it is installed, and on PATH
@@ -86,11 +89,13 @@ pub fn run(cmd: ServiceCmd, socket: &Path, out: &Out) -> Result<u8> {
         ServiceCmd::Run { port, supervised, .. } => serve(port, supervised, socket)?,
         ServiceCmd::Pair => {
             let store = Store::open()?;
-            let port = store
-                .port()
-                .filter(|p| answers(*p))
-                .context("the service is not running — start it with: butai service install")?;
+            let port = running_port(&store)?;
             invite(&store, port, out)?;
+        }
+        ServiceCmd::SshConfig => {
+            let entry = ssh_config(&alias(), addresses().first(), running_port(&Store::open()?)?);
+            let value = serde_json::json!({ "name": alias(), "ssh_config": entry });
+            out.emit_owned(&value, |w| Ok(write!(w, "{entry}")?))?;
         }
         ServiceCmd::Status => status(out)?,
         #[cfg(windows)]
@@ -218,6 +223,40 @@ fn supervise(port: Option<u16>) -> Result<()> {
 
 // ── telling people about it ─────────────────────────────────────────────────
 
+fn running_port(store: &Store) -> Result<u16> {
+    store
+        .port()
+        .filter(|p| answers(*p))
+        .context("the service is not running — start it with: butai service install")
+}
+
+/// What to add to `~/.ssh/config` on another computer. There is no `User`: the
+/// server lets in keys, whatever name they come with.
+fn ssh_config(alias: &str, address: Option<&IpAddr>, port: u16) -> String {
+    let address = address.map_or_else(|| alias.to_string(), IpAddr::to_string);
+    format!("Host {alias}\n    HostName {address}\n    Port {port}\n")
+}
+
+/// What this machine is called in that entry. Windows always sets the variable,
+/// and nowhere else is the service installed.
+fn alias() -> String {
+    alias_from(&std::env::var("COMPUTERNAME").unwrap_or_default())
+}
+
+/// A computer's name as one word `ssh` takes literally: a space would make two
+/// of it, and `*`, `?` and `!` make a pattern.
+fn alias_from(name: &str) -> String {
+    let word: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .collect();
+    match word.trim_matches('-') {
+        "" => "butai".into(),
+        word => word.into(),
+    }
+}
+
 /// Open a pairing and say what to do with it.
 fn invite(store: &Store, port: u16, out: &Out) -> Result<()> {
     let code = store.new_code()?;
@@ -231,6 +270,8 @@ fn invite(store: &Store, port: u16, out: &Out) -> Result<()> {
     let destinations: Vec<String> = addresses.iter().map(to).collect();
     let first = destinations.first().cloned().unwrap_or_else(|| "<this computer>".into());
     let minutes = pairing::CODE_LIFETIME.as_secs() / 60;
+    let name = alias();
+    let entry = ssh_config(&name, addresses.first(), port);
     let value = serde_json::json!({
         "destination": first,
         "other_destinations": destinations.get(1..).unwrap_or_default(),
@@ -239,6 +280,8 @@ fn invite(store: &Store, port: u16, out: &Out) -> Result<()> {
         "expires_in": pairing::CODE_LIFETIME.as_secs(),
         "fingerprint": fingerprint,
         "port": port,
+        "name": name,
+        "ssh_config": entry,
     });
     out.emit_owned(&value, |w| {
         writeln!(w, "On the other computer:")?;
@@ -250,6 +293,9 @@ fn invite(store: &Store, port: u16, out: &Out) -> Result<()> {
             writeln!(w, "On the same network, {other} works too.")?;
         }
         writeln!(w, "The code works once, for {minutes} minutes.")?;
+        writeln!(w)?;
+        writeln!(w, "To say {name} instead of the address, add this to ~/.ssh/config there:")?;
+        write!(w, "{entry}")?;
         Ok(())
     })
 }
@@ -315,6 +361,22 @@ fn is_tailscale(ip: &IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_computers_name_becomes_one_ssh_takes() {
+        for (name, alias) in [
+            ("HERCULES", "hercules"),
+            ("DESKTOP-QI5SLAO", "desktop-qi5slao"),
+            ("Paul's PC*", "paul-s-pc"),
+            ("", "butai"),
+        ] {
+            assert_eq!(alias_from(name), alias, "{name:?}");
+        }
+        assert_eq!(
+            ssh_config("hercules", Some(&"100.101.102.103".parse().unwrap()), 2222),
+            "Host hercules\n    HostName 100.101.102.103\n    Port 2222\n"
+        );
+    }
 
     #[test]
     fn tailscale_addresses_are_told_apart() {
