@@ -3373,7 +3373,9 @@ fn remember_layout(view: &mut View, saved: &mut SavedLayout, path: &std::path::P
             failed = Some(format!("zen not saved: {e}"));
         }
     }
-    if now.folds.remembered() != saved.folds.remembered() {
+    if now.folds.remembered() != saved.folds.remembered()
+        || now.folds.cluster_folded() != saved.folds.cluster_folded()
+    {
         if let Err(e) = crate::config::Config::save_folds_at(path, &now.folds) {
             failed = Some(format!("folds not saved: {e}"));
         }
@@ -10612,12 +10614,23 @@ fn route_input(
                     // caller of either was a unit test. Reported as the compute
                     // column not expanding when you press the button, which is
                     // exactly what it was.
-                    if let Some(i) =
+                    if let Some(on) =
                         hit::on_compute(*cols, *rows, view, &fleet_machines, m.column, m.row)
                     {
+                        use chrome::cluster::ComputeHit;
                         drag.press(view, *cols, *rows, m.column, m.row, metrics);
-                        if let Some(machine) = fleet_machines.get(i) {
-                            view.folds.toggle_expanded(machine.label);
+                        match on {
+                            ComputeHit::Machine(i) => {
+                                if let Some(machine) = fleet_machines.get(i) {
+                                    view.folds.toggle_expanded(machine.label);
+                                }
+                            }
+                            ComputeHit::Cluster => view.folds.toggle_cluster(),
+                            // The same gauge again puts the busiest back.
+                            ComputeHit::Reading(r) => {
+                                view.cluster_pick = (view.cluster_pick != Some(r)).then_some(r);
+                            }
+                            ComputeHit::Busiest => view.cluster_pick = None,
                         }
                         return Flow::Continue;
                     }
@@ -19353,6 +19366,7 @@ Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
         assert!(!remember_layout(&mut view, &mut saved, &path));
 
         let back = load();
+        assert!(!back.cluster_folded(), "it starts open");
         assert!(back.machine_folded("gpu-box") && !back.machine_folded("local"));
         assert!(back.space_folded("local", "/code/tides"));
         assert!(!back.space_folded("gpu-box", "/code/tides"), "another machine's");
@@ -19365,6 +19379,12 @@ Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
         remember_layout(&mut view, &mut saved, &path);
         assert!(!path.exists());
         std::fs::write(&path, before).unwrap();
+
+        // The cluster above them is, both ways.
+        view.folds.toggle_cluster();
+        remember_layout(&mut view, &mut saved, &path);
+        assert!(load().cluster_folded());
+        view.folds.toggle_cluster();
 
         view.folds.toggle_machine("gpu-box");
         view.folds.toggle_space("local", "/code/tides");

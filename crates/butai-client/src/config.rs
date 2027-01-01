@@ -110,6 +110,8 @@ pub struct BoothConfig {
     pub folded_projects: Vec<String>,
     /// Projects and worktrees whose chats are folded away: `machine:/folder`.
     pub folded: Vec<String>,
+    /// COMPUTE's `cluster` block is folded to its one row.
+    pub folded_cluster: bool,
 }
 
 /// One `[[prompts]]` block: a name to pick it by and the text it sends.
@@ -822,8 +824,8 @@ impl Config {
         })
     }
 
-    /// Remember what is folded in BOOTH's fleet, under `[booth]`. A list with
-    /// nothing in it is no key.
+    /// Remember what is folded in BOOTH, under `[booth]`. A list with nothing in
+    /// it is no key, and neither is a cluster that is open.
     pub fn save_folds_at(path: &Path, folds: &crate::chrome::Folds) -> std::io::Result<()> {
         edit_config(path, |doc| {
             let booth = table(doc, "booth");
@@ -835,6 +837,11 @@ impl Config {
                 } else {
                     booth[key] = toml_edit::value(set.iter().collect::<toml_edit::Array>());
                 }
+            }
+            if folds.cluster_folded() {
+                booth["folded_cluster"] = toml_edit::value(true);
+            } else if let Some(t) = booth.as_table_like_mut() {
+                t.remove("folded_cluster");
             }
         })
     }

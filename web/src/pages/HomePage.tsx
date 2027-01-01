@@ -11,7 +11,6 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Empty } from "@/components/Empty";
-import { Meter } from "@/components/Meter";
 import { Gauge } from "@/components/Gauge";
 import { HintBar } from "@/components/HintBar";
 import { Row } from "@/components/Row";
@@ -41,11 +40,13 @@ import {
   type MachineRow,
   type SpaceRow,
 } from "@/logic/fleet.ts";
+import { clusterOf, countLabel, type Reading } from "@/logic/cluster.ts";
 import type { TermTheme } from "@/logic/palette.ts";
 import { roleTone, knownLabels, labelsOf, roleOf, toggleLabel, type Tags } from "@/logic/tags.ts";
 import { homeVerbs } from "@/logic/verbs.ts";
 
-import { MARK_TONE, SCROLLER, agentMark, hints, loadTone, num, sysGauges } from "./parts.ts";
+import { ClusterBlock, ClusterLine, MachinesRule, SummaryRow } from "./Cluster.tsx";
+import { MARK_TONE, SCROLLER, agentMark, hints, loadTone, machineReading, num, sysGauges } from "./parts.ts";
 
 // ---------------------------------------------------------------------------
 // What the page is handed
@@ -453,19 +454,36 @@ function FleetList({
 /// A daemon that is down is a marker here rather than an absence: "the gpu box
 /// has nothing open" and "the gpu box is unreachable" are not the same sentence,
 /// and this is the page where the difference is most useful.
-function Machine({ m, open, onToggle }: { m: MachineRow; open: boolean; onToggle: () => void }) {
+function Machine({ m, open, pick, onToggle }: {
+  m: MachineRow;
+  open: boolean;
+  /// The reading every row shows in place of its busiest: see `ClusterBlock`.
+  pick: Reading | null;
+  onToggle: () => void;
+}) {
   const down = machineIsDown(m);
   const sys = m.sys;
   const gauges = down || !open ? [] : sysGauges(sys);
   const conts = sys?.containers.length ?? 0;
   const stacks = sys?.stacks.length ?? 0;
   const p = machinePressure(sys);
-  if (!open) return <Row compact onSelect={onToggle} title={down ? m.error ?? "host is away" : `${p.label} ${num(p.pct)}%`}>
-    <span className="text-dim">&gt;</span><span className="min-w-0 truncate">{m.label}</span>
-    {!down && sys ? <Meter value={p.pct} tone={loadTone(p.pct)} className="w-auto flex-1" /> : <span className="flex-1" />}
-    <span className="text-dim">{m.agents}</span>
-    <span className={down ? "text-bad" : p.pct >= 85 ? "text-bad" : "text-dim"}>{down ? "away" : sys ? `${p.label} ${num(p.pct)}%` : "—"}</span>
-  </Row>;
+  if (!open) {
+    const r = down ? { text: "away", pct: null }
+      : !sys ? { text: "—", pct: null }
+      : pick ? machineReading(sys, pick)
+      : { text: `${p.label} ${num(p.pct)}%`, pct: p.pct };
+    return (
+      <SummaryRow
+        label={m.label}
+        title={down ? m.error ?? "host is away" : `${p.label} ${num(p.pct)}%`}
+        agents={m.agents}
+        text={r.text}
+        pct={r.pct}
+        tone={down ? "bad" : undefined}
+        onSelect={onToggle}
+      />
+    );
+  }
 
   return (
     // `py-0 gap-0`: shadcn's `Card` is 24px of padding and a 24px gap between
@@ -527,6 +545,10 @@ export function HomePage({
   // does not rebuild the fleet.
   const rows = useMemo(() => allAgentRows(world.workspaces, world.daemons), [world.workspaces, world.daemons]);
   const machines = useMemo(() => machineRows(world.daemons, rows), [world.daemons, rows]);
+  const cluster = useMemo(() => clusterOf(machines), [machines]);
+  const [picked, setPicked] = useState<Reading | null>(null);
+  // With one machine left there is no gauge to have picked, or to unpick.
+  const pick = cluster ? picked : null;
   const spaces = useMemo(
     () => fleetSpaces(world.workspaces, world.daemons, rows, pin),
     [world.workspaces, world.daemons, rows, pin],
@@ -622,18 +644,39 @@ export function HomePage({
             {...(fontPx != null ? { fontPx } : {})}
             {...(stage ?? {})}
           />
+          {cluster?.counted ? <ClusterLine c={cluster} className="md:hidden" /> : null}
         </section>
 
         <section className="hidden min-h-0 min-w-0 flex-col border-l border-border bg-card md:flex">
-          <SectionTitle>compute</SectionTitle>
+          <SectionTitle
+            action={cluster ? (
+              <span className={cn("px-1", cluster.counted < cluster.machines ? "text-warn" : "text-dim")}>{countLabel(cluster)}</span>
+            ) : undefined}
+          >
+            compute
+          </SectionTitle>
           <ScrollArea className={cn("min-h-0 flex-1", SCROLLER)}>
             <div className="flex flex-col gap-2 p-2">
               {!machines.length ? <Empty>no machines</Empty> : null}
+              {cluster ? (
+                <>
+                  <ClusterBlock
+                    c={cluster}
+                    machines={machines}
+                    folded={folds.cluster}
+                    onFold={() => on.fold({ ...folds, cluster: !folds.cluster })}
+                    pick={pick}
+                    onPick={setPicked}
+                  />
+                  <MachinesRule pick={pick} onPick={setPicked} />
+                </>
+              ) : null}
               {machines.map((m) => (
                 <Machine
                   key={m.daemon}
                   m={m}
                   open={folds.expanded.has(m.label)}
+                  pick={pick}
                   onToggle={() => on.fold({ ...folds, expanded: toggleFold(folds.expanded, m.label) })}
                 />
               ))}

@@ -104,6 +104,8 @@ export interface Folds {
   machines: ReadonlySet<string>;
   spaces: ReadonlySet<Qid>;
   expanded: ReadonlySet<string>;
+  /// COMPUTE's `cluster` block is down to its one row. It starts open.
+  cluster: boolean;
 }
 
 /// Nothing folded, and every machine a summary.
@@ -111,6 +113,7 @@ export const NO_FOLDS: Folds = Object.freeze({
   machines: new Set<string>(),
   spaces: new Set<Qid>(),
   expanded: new Set<string>(),
+  cluster: false,
 });
 
 /// One machine's block in the COMPUTE column.
@@ -338,6 +341,7 @@ export function toggleAllSpaces(folds: Folds, spaces: readonly SpaceRow[]): Fold
     machines: new Set<string>(),
     spaces: allShut ? new Set<Qid>() : new Set<Qid>(every),
     expanded: folds.expanded,
+    cluster: folds.cluster,
   };
 }
 

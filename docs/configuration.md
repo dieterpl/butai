@@ -566,6 +566,7 @@ chip on FLEET's bottom border) or move a row with `J`/`K`.
 | `folded_machines` | list of strings | `[]` | client | Machines folded in the fleet, by label. |
 | `folded_projects` | list of strings | `[]` | client | Projects whose worktrees are folded away, as `machine:/repository/.git`. |
 | `folded` | list of strings | `[]` | client | Projects and worktrees whose chats are folded away, as `machine:/folder`. |
+| `folded_cluster` | bool | `false` | client | COMPUTE's `cluster` block is folded to its one row. |
 
 ```toml
 [booth]

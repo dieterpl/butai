@@ -22,6 +22,7 @@
 mod model;
 pub use model::*;
 
+pub mod cluster;
 pub mod dialog;
 pub use dialog::DialogOverlay;
 
@@ -2844,6 +2845,10 @@ pub struct Folds {
     /// is asked for, because the column's job is choosing between machines and
     /// the gauges are what you look at once you have chosen.
     expanded: BTreeSet<String>,
+    /// COMPUTE's `cluster` block is down to its one row. Remembered, where the
+    /// machines' gauges are not: it starts open, so a fold that was forgotten
+    /// would have to be made again every start.
+    cluster: bool,
 }
 
 impl Folds {
@@ -2859,6 +2864,7 @@ impl Folds {
             spaces: set(&c.folded),
             projects: set(&c.folded_projects),
             expanded: BTreeSet::new(),
+            cluster: c.folded_cluster,
         }
     }
 
@@ -2897,6 +2903,14 @@ impl Folds {
 
     pub fn toggle_expanded(&mut self, label: &str) {
         toggle(&mut self.expanded, label.to_string());
+    }
+
+    pub fn cluster_folded(&self) -> bool {
+        self.cluster
+    }
+
+    pub fn toggle_cluster(&mut self) {
+        self.cluster = !self.cluster;
     }
 
     /// Fold every project, or open every project — whichever leaves more of the
@@ -3343,6 +3357,9 @@ pub struct View {
     /// gauges cannot be scrolled to start halfway down the stack — the rule
     /// that put a GPU under the wrong name.
     pub booth_compute_scroll: usize,
+    /// The reading COMPUTE's machines show in place of each one's busiest: the
+    /// cluster gauge that was pressed.
+    pub cluster_pick: Option<cluster::Reading>,
     /// A destructive git-menu row waiting on its confirm box.
     pub pending_menu_action: Option<crate::git_menu::GitAction>,
     /// The one the box was answered "yes" to, so the second pass through
@@ -3457,6 +3474,7 @@ impl Default for View {
             overlay: None,
             page: Page::default(),
             booth_compute_scroll: 0,
+            cluster_pick: None,
             booth_first: 0,
             booth_followed: 0,
             stage_followed: None,
@@ -6061,9 +6079,15 @@ fn draw_booth_page(
     );
 
     // ---- compute column ----
+    let cluster = cluster::cluster(scene.machines);
     if cols.compute_box.width > 0 {
         draw_box(buf, cols.compute_box, " COMPUTE ", theme.rule, theme.ground);
+        if let Some(c) = &cluster {
+            cluster::draw_count(buf, cols.compute_box, c, theme);
+        }
         out.wants_anim |= draw_compute(buf, cols.compute_rows, scene.machines, view, theme);
+    } else if let Some(c) = &cluster {
+        cluster::draw_line(buf, cols.stage_box, c, theme);
     }
 
     out
@@ -6108,7 +6132,7 @@ pub fn booth_compute_machine_at(
     x: u16,
     y: u16,
 ) -> Option<usize> {
-    let area = cols.compute_rows;
+    let area = cluster::compute_layout(cols.compute_rows, machines, view).machines;
     if x < area.x || x >= area.x + area.width || y < area.y || y >= area.y + area.height {
         return None;
     }
@@ -6134,7 +6158,8 @@ pub fn booth_compute_machine_at(
     None
 }
 
-/// One summary per machine; expansion reuses the existing SYSTEM renderer.
+/// The cluster, then one summary per machine; expansion reuses the existing
+/// SYSTEM renderer.
 fn draw_compute(
     buf: &mut Buffer,
     area: LRect,
@@ -6143,6 +6168,31 @@ fn draw_compute(
     theme: &Theme,
 ) -> bool {
     let mut anim = false;
+    let cluster = cluster::cluster(machines);
+    let layout = cluster::layout_of(area, cluster.as_ref(), view);
+    if let (Some(c), Some(y)) = (&cluster, layout.head) {
+        let up = c.counted > 0;
+        let row = Summary {
+            name: cluster::CLUSTER_LABEL,
+            name_fg: if up { theme.ink } else { theme.faint },
+            open: !view.folds.cluster_folded(),
+            agents: up.then_some(c.agents),
+            value: if up { headline(&c.read(), theme) } else { away(theme) },
+            value_w: 0,
+        };
+        anim |= draw_compute_summary(buf, area, y, &row, view, theme);
+        cluster::draw_gauges(buf, area, &layout, c, view.cluster_pick, theme);
+    }
+
+    // With no cluster there is nothing to have picked a reading on, and nothing
+    // to unpick it with.
+    let pick = view.cluster_pick.filter(|_| layout.head.is_some());
+    let values: Vec<Value> = machines.iter().map(|m| machine_value(m, pick, view, theme)).collect();
+    // One width for the column, so the counts and the meters line up whatever
+    // the readings beside them are.
+    let value_w = values.iter().map(value_width).max().unwrap_or(0);
+
+    let area = layout.machines;
     let bottom = area.y + area.height;
     let mut y = area.y;
 
@@ -6151,9 +6201,9 @@ fn draw_compute(
         if y >= bottom {
             break;
         }
-        let read = machine_read(m.sys, &view.disks);
         let expanded = view.folds.machine_expanded(m.label);
-        anim |= draw_compute_summary(buf, area, y, m, &read, view, theme);
+        let row = machine_summary(m, expanded, values[d].clone(), value_w, theme);
+        anim |= draw_compute_summary(buf, area, y, &row, view, theme);
 
         // Rows left under the summary for whatever this machine puts there.
         let room = bottom.saturating_sub((y + 1).min(bottom));
@@ -6176,39 +6226,97 @@ fn draw_compute(
     anim
 }
 
+/// What a COMPUTE row reads on the right: the words, each in its colour, and the
+/// level its meter draws. `None` is no meter.
+type Value = (Vec<(String, Color)>, Option<f32>);
+
+fn value_width(v: &Value) -> u16 {
+    v.0.iter().map(|(s, _)| s.chars().count() as u16).sum()
+}
+
+/// The busiest reading, named.
+fn headline(read: &MachineRead, theme: &Theme) -> Value {
+    let p = read.pressure();
+    (vec![(format!("{} {:>3.0}%", p.label, p.pct), theme.role(load_role(p.pct)))], Some(p.pct))
+}
+
+/// A machine that is away says the word instead, in the colour you notice
+/// without reading. Its gauges would go on animating from telemetry nobody is
+/// taking any more, and a moving trace is a strong claim to be alive — so there
+/// is no meter either, and no block under it.
+fn away(theme: &Theme) -> Value {
+    (vec![("away".to_string(), theme.attention)], None)
+}
+
+/// What a machine's row reads: the picked reading, or its busiest.
+fn machine_value(
+    m: &MachineRow<'_>,
+    pick: Option<cluster::Reading>,
+    view: &View,
+    theme: &Theme,
+) -> Value {
+    match pick {
+        _ if !m.live => away(theme),
+        Some(r) => cluster::machine_reading(m.sys, r, theme),
+        None => headline(&machine_read(m.sys, &view.disks), theme),
+    }
+}
+
+fn machine_summary<'a>(
+    m: &MachineRow<'a>,
+    open: bool,
+    value: Value,
+    value_w: u16,
+    theme: &Theme,
+) -> Summary<'a> {
+    Summary {
+        name: m.label,
+        name_fg: if m.live { theme.machine } else { theme.faint },
+        open,
+        agents: m.live.then_some(m.agents),
+        value,
+        value_w,
+    }
+}
+
+/// One row of COMPUTE: a machine's, or the cluster's.
+struct Summary<'a> {
+    name: &'a str,
+    name_fg: Color,
+    open: bool,
+    /// `None` while it is away: the last count it sent is not one to repeat.
+    agents: Option<usize>,
+    value: Value,
+    /// The least room to leave the value, so a column of them lines up.
+    value_w: u16,
+}
+
 fn draw_compute_summary(
     buf: &mut Buffer,
     area: LRect,
     y: u16,
-    m: &MachineRow<'_>,
-    read: &MachineRead,
+    row: &Summary<'_>,
     view: &View,
     theme: &Theme,
 ) -> bool {
     let bound = area.x + area.width;
     fill_row(buf, area.x, y, bound, theme.ground);
 
-    // A machine that is away keeps its last agent count out of the row and says
-    // the word instead, in the colour you notice without reading. Its gauges
-    // would go on animating from telemetry nobody is taking any more, and a
-    // moving trace is a strong claim to be alive — so there is no meter either,
-    // and no block under it.
-    let pressure = m.live.then(|| read.pressure());
-    let (value, value_fg) = match pressure {
-        Some(p) => (format!("{} {:>3.0}%", p.label, p.pct), theme.role(load_role(p.pct))),
-        None => ("away".to_string(), theme.attention),
-    };
-    let vw = value.chars().count() as u16;
-    let value_x = bound.saturating_sub(vw);
-    put_str(buf, value_x, y, &value, bound, Pen::new(value_fg, theme.ground));
+    let (words, level) = &row.value;
+    let mut x = bound.saturating_sub(value_width(&row.value));
+    for (s, fg) in words {
+        put_str(buf, x, y, s, bound, Pen::new(*fg, theme.ground));
+        x += s.chars().count() as u16;
+    }
 
     let name_x = area.x + 2;
-    let mut next = value_x; // left edge of the leftmost right-hand field so far
+    // left edge of the leftmost right-hand field so far
+    let mut next = bound.saturating_sub(value_width(&row.value).max(row.value_w));
 
     // The count before the meter, and deliberately: the meter is the reading
     // drawn a second way, and how many agents a machine is running is a fact
     // that appears nowhere else on this page.
-    let count = if m.live { m.agents.to_string() } else { "·".to_string() };
+    let count = row.agents.map_or("·".to_string(), |n| n.to_string());
     let cw = count.chars().count() as u16;
     if next > name_x + COMPUTE_MIN_NAME + cw {
         let count_x = next - 1 - cw;
@@ -6217,24 +6325,17 @@ fn draw_compute_summary(
     }
 
     let meter_w = next.saturating_sub(name_x + COMPUTE_MIN_NAME + 1).min(COMPUTE_METER_MAX);
-    if let Some(p) = pressure.filter(|_| meter_w >= COMPUTE_METER_MIN) {
+    if let Some(pct) = level.filter(|_| meter_w >= COMPUTE_METER_MIN) {
         let meter_x = next - 1 - meter_w;
-        draw_meter(buf, meter_x, y, meter_w, p.pct, theme.role(load_role(p.pct)), theme);
+        draw_meter(buf, meter_x, y, meter_w, pct, theme.role(load_role(pct)), theme);
         next = meter_x;
     }
 
-    let mark = if view.folds.machine_expanded(m.label) { "v" } else { ">" };
+    let mark = if row.open { "v" } else { ">" };
     put_str(buf, area.x, y, mark, bound, Pen::new(theme.faint, theme.ground));
     let room = next.saturating_sub(name_x).saturating_sub(1);
-    let (text, moving) = marquee(m.label, room as usize, view.tick);
-    put_str(
-        buf,
-        name_x,
-        y,
-        &text,
-        next,
-        Pen::new(if m.live { theme.machine } else { theme.faint }, theme.ground),
-    );
+    let (text, moving) = marquee(row.name, room as usize, view.tick);
+    put_str(buf, name_x, y, &text, next, Pen::new(row.name_fg, theme.ground));
     moving
 }
 
@@ -11580,10 +11681,19 @@ mod tests {
         let view = View::default();
         let theme = Theme::default();
 
-        let read = machine_read(&sys, &view.disks);
+        fn summary<'a>(m: &MachineRow<'a>, view: &View, theme: &Theme) -> Summary<'a> {
+            machine_summary(m, false, machine_value(m, None, view, theme), 0, theme)
+        }
         let row = |w: u16| {
             let mut b = buf(w, 1);
-            draw_compute_summary(&mut b, LRect::new(0, 0, w, 1), 0, &m, &read, &view, &theme);
+            draw_compute_summary(
+                &mut b,
+                LRect::new(0, 0, w, 1),
+                0,
+                &summary(&m, &view, &theme),
+                &view,
+                &theme,
+            );
             text_of(&b, 0).trim_end().to_string()
         };
 
@@ -11613,7 +11723,14 @@ mod tests {
         // strong claim to be alive.
         let gone = MachineRow { live: false, ..m };
         let mut b = buf(34, 1);
-        draw_compute_summary(&mut b, LRect::new(0, 0, 34, 1), 0, &gone, &read, &view, &theme);
+        draw_compute_summary(
+            &mut b,
+            LRect::new(0, 0, 34, 1),
+            0,
+            &summary(&gone, &view, &theme),
+            &view,
+            &theme,
+        );
         let text = text_of(&b, 0);
         assert!(text.contains("away") && !text.contains('█'), "{text:?}");
     }
@@ -11820,7 +11937,10 @@ mod tests {
         let base = View { page: Page::Booth, ..Default::default() };
         let geom = page_geom(160, 30, &base);
         let c = booth_columns(booth_area(160, &geom));
-        let area = c.compute_rows;
+        let column = c.compute_rows;
+        // The list's part of the column, under the cluster block.
+        let area = cluster::compute_layout(column, &ms, &base).machines;
+        assert!(area.y > column.y, "four machines are a cluster");
         let bottom = area.y + area.height;
 
         for scroll in 0..ms.len() {
@@ -11830,7 +11950,7 @@ mod tests {
             // of another.
             view.folds.toggle_expanded("gpu-box");
             let mut b = buf(160, 30);
-            draw_compute(&mut b, area, &ms, &view, &Theme::default());
+            draw_compute(&mut b, column, &ms, &view, &Theme::default());
             // Only this column's cells: `local` is a fleet heading too, and a
             // whole-row read would find it there.
             let col = |y: u16| -> String {
@@ -12099,7 +12219,13 @@ mod tests {
         );
 
         // Collapsed COMPUTE gives each machine one headline and keeps resource
-        // detail in the existing expanded renderer.
+        // detail in the existing expanded renderer. The cluster above them is
+        // open until it is folded, and has tests of its own.
+        let mut view = view.clone();
+        view.folds.toggle_cluster();
+        let mut b = buf(160, 40);
+        draw(&mut b, 160, 40, &scene, &view, &Theme::default());
+        let screen: String = (0..40).map(|y| text_of(&b, y)).collect::<Vec<_>>().join("\n");
         assert!(screen.contains("COMPUTE"), "{screen}");
         assert!(screen.contains("CPU  42%"), "the worst reading, named:\n{screen}");
         assert!(!screen.contains("8/32G"), "collapsed machines show only a summary:\n{screen}");
@@ -13318,9 +13444,9 @@ mod tests {
         let compute = |live: bool| {
             let m = MachineRow { label: "gpu-box", sys: &sys, agents: 3, live };
             let view = View::default();
-            let read = machine_read(&sys, &view.disks);
+            let row = machine_summary(&m, false, machine_value(&m, None, &view, &theme), 0, &theme);
             let mut b = buf(34, 1);
-            draw_compute_summary(&mut b, LRect::new(0, 0, 34, 1), 0, &m, &read, &view, &theme);
+            draw_compute_summary(&mut b, LRect::new(0, 0, 34, 1), 0, &row, &view, &theme);
             b.cell((2, 0)).unwrap().fg
         };
         assert_eq!(compute(true), theme.machine);

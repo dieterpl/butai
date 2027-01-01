@@ -67,6 +67,9 @@
   --color-dim: var(--dim);
   --color-faint: var(--faint);
   --color-run: var(--run);
+  /* The palette's `info` role. It was used by name and never defined, so what
+     it coloured was drawn in plain ink. */
+  --color-info: var(--run);
   --color-ok: var(--ok);
   --color-warn: var(--warn);
   --color-bad: var(--bad);

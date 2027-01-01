@@ -249,11 +249,11 @@ describe("the store", () => {
     // number is a rail 99999px wide with the settings page that would fix it
     // pushed off the screen.
     const absurd = load(store(JSON.stringify({
-      theme: "no-such-theme", fontPx: 9000, leftRail: 99999, rightRail: 3, zen: "yes",
+      theme: "no-such-theme", fontPx: 9000, leftRail: 99999, rightRail: 3, zen: "yes", clusterFolded: 1,
       defaultAgent: 12, procsHeight: 5, systemHeight: 99999,
     })));
     expect(absurd).toEqual({
-      theme: "blueprint-dark", fontPx: 40, leftRail: 640, rightRail: 180, zen: true, defaultAgent: "",
+      theme: "blueprint-dark", fontPx: 40, leftRail: 640, rightRail: 180, zen: true, clusterFolded: true, defaultAgent: "",
       procsHeight: 54, systemHeight: 1200,
     });
   });

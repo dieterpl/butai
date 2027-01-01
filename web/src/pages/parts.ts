@@ -29,10 +29,11 @@ import type { VariantProps } from "class-variance-authority";
 import type { badgeVariants } from "@/components/ui/badge";
 import type { Hint } from "@/components/HintBar";
 import type { MeterTone } from "@/components/Meter";
+import { machineNet, type Cluster, type Reading } from "@/logic/cluster.ts";
 import { AGENT_MARK, fmtGb, loadClass, procClass } from "@/logic/dom.ts";
 import { fits, keyText, type Verb } from "@/logic/verbs.ts";
 import type { QualifiedAgent } from "@/logic/events.ts";
-import type { AgentDto, AgentState, DiskDto, SysDto } from "@/protocol/generated/protocol.ts";
+import type { AgentDto, AgentState, DiskDto, NetDto, SysDto } from "@/protocol/generated/protocol.ts";
 
 // ---------------------------------------------------------------------------
 // Status marks
@@ -178,7 +179,7 @@ export function num(n: number | null | undefined): string {
 /// exactly what someone reaches for to check it. `cap_pair` in
 /// `crates/butai-client/src/chrome/mod.rs` is the same reading.
 const TIB = 1024;
-function capPair(usedGb: number, totalGb: number): string {
+export function capPair(usedGb: number, totalGb: number): string {
   if (totalGb >= TIB) return `${(usedGb / TIB).toFixed(1)}/${(totalGb / TIB).toFixed(1)}T`;
   // Whole gigabytes on both halves, unlike the ram row's `10.5/79G`. A disk is
   // three digits where memory is two, so the decimal is a tenth of a percent of
@@ -209,6 +210,98 @@ const DISK_MAX = 3;
 /// put such a key here yet, so this is the default and only the default.
 export function railDisks(sys: SysDto | null | undefined): DiskDto[] {
   return (sys?.disks || []).filter((d) => d.kind === "local").slice(0, DISK_MAX);
+}
+
+/// Bytes per second, short.
+export function rate(bps: number): string {
+  if (bps >= 1e9) return `${(bps / 1e9).toFixed(1)}G`;
+  if (bps >= 1e6) return `${(bps / 1e6).toFixed(1)}M`;
+  return bps >= 1e3 ? `${Math.round(bps / 1e3)}k` : `${Math.round(bps)}B`;
+}
+
+/// A link's two traces, on one scale so the pair compares like with like.
+function netGauge(n: NetDto, key: string, label: string): GaugeSpec {
+  const peak = Math.max(64 * 1024, ...n.rx_hist, ...n.tx_hist);
+  const scale = (v: number) => (v < 4 * 1024 ? 0 : Math.min(100, (v / peak) * 100));
+  return {
+    key,
+    label,
+    value: 0,
+    tone: "accent",
+    text: `↓${rate(n.rx_bps)} ↑${rate(n.tx_bps)}`,
+    traffic: { rx: n.rx_hist.map(scale), tx: n.tx_hist.map(scale) },
+  };
+}
+
+/// The cluster's gauges: the same four the terminal draws, in its words. `cpu`
+/// says how many threads, `gpu` how many cards, and RAM its percentage beside
+/// the gigabytes, since `139/347G` is a division nobody does in their head.
+export function clusterGauges(c: Cluster): (GaugeSpec & { reading: Reading })[] {
+  if (!c.counted) return [];
+  const { sys } = c;
+  const ram = sys.ram_total_gb ? (100 * sys.ram_used_gb) / sys.ram_total_gb : 0;
+  const out: (GaugeSpec & { reading: Reading })[] = [
+    {
+      reading: "CPU",
+      key: "cpu",
+      label: "cpu" + (sys.cpu_threads ? ` ${sys.cpu_threads}T` : ""),
+      history: sys.cpu_hist,
+      value: sys.cpu_pct,
+      tone: loadTone(sys.cpu_pct),
+      text: num(sys.cpu_pct) + "%",
+    },
+    {
+      reading: "RAM",
+      key: "ram",
+      label: "ram",
+      history: sys.ram_hist,
+      value: ram,
+      tone: loadTone(ram),
+      text: `${num(ram)}% ${capPair(sys.ram_used_gb, sys.ram_total_gb)}`,
+    },
+  ];
+  for (const g of sys.gpus) {
+    out.push({
+      reading: "GPU",
+      key: "gpu",
+      label: `gpu ${g.name}`,
+      history: g.hist,
+      value: g.pct,
+      tone: loadTone(g.pct),
+      text: `${num(g.pct)}% ${capPair(g.mem_used_gb, g.mem_total_gb)}`,
+    });
+  }
+  for (const n of sys.net) out.push({ reading: "NET", ...netGauge(n, "net", "net") });
+  return out;
+}
+
+/// What a machine answers when one reading is picked, and the level its meter
+/// draws. `pct: null` is no meter: traffic has no full scale, and a machine with
+/// no GPU is not one at 0%.
+export function machineReading(sys: SysDto, r: Reading): { text: string; pct: number | null } {
+  switch (r) {
+    case "CPU": {
+      const t = sys.cpu_threads ?? sys.cpu_cores;
+      return { text: `${num(sys.cpu_pct)}%` + (t ? ` ${t}T` : ""), pct: sys.cpu_pct };
+    }
+    case "RAM":
+      return {
+        text: capPair(sys.ram_used_gb, sys.ram_total_gb),
+        pct: sys.ram_total_gb ? (100 * sys.ram_used_gb) / sys.ram_total_gb : 0,
+      };
+    case "GPU": {
+      const gpus = sys.gpus || [];
+      if (!gpus.length) return { text: "no gpu", pct: null };
+      const pct = Math.max(...gpus.map((g) => g.pct));
+      const used = gpus.reduce((n, g) => n + g.mem_used_gb, 0);
+      const total = gpus.reduce((n, g) => n + g.mem_total_gb, 0);
+      return { text: `${num(pct)}% ${capPair(used, total)}`, pct };
+    }
+    case "NET": {
+      const n = machineNet(sys);
+      return { text: n ? `↓${rate(n.rx_bps)} ↑${rate(n.tx_bps)}` : "no net", pct: null };
+    }
+  }
 }
 
 /// One machine's telemetry as the rows a column of gauges draws — cpu, ram,
@@ -247,13 +340,8 @@ export function sysGauges(sys: SysDto | null | undefined): GaugeSpec[] {
       text: num(g.pct) + "% " + fmtGb(g.mem_used_gb) + "/" + num(g.mem_total_gb) + "G",
     });
   });
-  const rate = (bps: number) => bps >= 1e9 ? `${(bps / 1e9).toFixed(1)}G` : bps >= 1e6 ? `${(bps / 1e6).toFixed(1)}M` : bps >= 1e3 ? `${Math.round(bps / 1e3)}k` : `${Math.round(bps)}B`;
   (sys.net ?? []).filter(n => n.carrier && !["loopback", "bridge", "veth"].includes(n.kind)).slice(0, 2).forEach(n => {
-    const peak = Math.max(64 * 1024, ...n.rx_hist, ...n.tx_hist);
-    const scale = (v: number) => v < 4 * 1024 ? 0 : Math.min(100, v / peak * 100);
-    out.push({ key: `net:${n.name}`, label: `net ${n.name}`, value: 0, tone: "accent",
-      text: `↓${rate(n.rx_bps)} ↑${rate(n.tx_bps)}`,
-      traffic: { rx: n.rx_hist.map(scale), tx: n.tx_hist.map(scale) } });
+    out.push(netGauge(n, `net:${n.name}`, `net ${n.name}`));
   });
   // Disks last, below the things that move: they are the slowest reading here,
   // so they are what the eye passes on the way somewhere else. The mount is in

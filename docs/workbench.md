@@ -818,12 +818,12 @@ everyone's.
 
 ```
 ┌ FLEET (21) ─────────────[+]┐┌ claude · local:butai ────────┐┌ COMPUTE ────────────────┐
-│v local              7 +    ┃│                              ││                         │
-│├─v butai              + ↗  ┃│                              ││> local    ██  7 RAM  59%│
-││ ├─ ▲  claude  lead  +1 ↗ ✕━│  ? Run the migration?        ││> build-01 ██  5 CPU  71%│
-││ ├─ ⠋  codex    worker  ↗ ✕━│                              ││> gpu-box  ██  4 CPU  97%│
-││ ├─ ●  aider            ↗ ✕┃│                              ││> mini     ██  5 RAM  22%│
-││ └─ ·  gemini           ↗ ✕┃│                              ││                         │
+│v local              7 +    ┃│                              ││> cluster  ██ 21 CPU  62%│
+│├─v butai              + ↗  ┃│                              │├ MACHINES ────── busiest ┤
+││ ├─ ▲  claude  lead  +1 ↗ ✕━│  ? Run the migration?        ││> local    ██  7 RAM  59%│
+││ ├─ ⠋  codex    worker  ↗ ✕━│                              ││> build-01 ██  5 CPU  71%│
+││ ├─ ●  aider            ↗ ✕┃│                              ││> gpu-box  ██  4 CPU  97%│
+││ └─ ·  gemini           ↗ ✕┃│                              ││> mini     ██  5 RAM  22%│
 │├─v caliper            + ↗  ━│                              ││                         │
 ││ ├─ ○  claude     loop  ↗ ✕┃│                              ││                         │
 ││ └─ ■  codex        cli ↗ ✕┃│                              ││                         │
@@ -837,6 +837,7 @@ everyone's.
 
 That is a 120-by-30 terminal with rows 14 to 26 of the list left out (the `⋮`).
 The cursor is on `claude` in `butai`, which is why the stage shows its question.
+The `cluster` block is folded here.
 
 **Every button is one cell, in a fixed column at the right edge.** An agent row
 has `↗`, go there, and `✕`, end that chat. A project row has `+`, start the
@@ -1128,6 +1129,52 @@ history traces, hardware details, interfaces and watched filesystems. Clicking
 that expanded block collapses it again. An away machine shows `away` and never
 expands stale telemetry. The wheel scrolls in machines, and `j`/`k` stay with
 the fleet.
+
+**The `cluster` block** is on top of them once two machines are connected: all of
+them, as one.
+
+```
+v cluster    ██████   11 GPU  73%
+  CPU 82T                     42%
+  ⣀⣀⣀⣀⣤⣤⣤⣤⣶⣶⣤⣤⣤⣤⣀⣀⣀⣤⣤⣤⣤⣤⣶⣤⣤⣤⣤
+  RAM                40% 139/347G
+  ⣀⣀⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤
+  GPU 3 cards          64% 44/60G
+  ⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶⣶
+  NET                  ↓42M ↑3.3M
+  ↓⣀⣀⣤⣤⣶⣶⣿⣶⣶⣤⣤⣀⣀⣤⣤⣶⣶⣿⣶⣶⣤⣤⣀⣤⣶⣶
+  ↑⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀
+├ MACHINES ─────────────── busiest ┤
+```
+
+It folds like a machine: a press on its name takes it to one row and back. Unlike
+a machine it starts open, and its fold is remembered, as `[booth] folded_cluster`.
+
+**It adds up; it does not average percentages.** CPU is busy threads out of all
+threads, so a 32-thread box counts for more than a 10-thread one. RAM and GPU
+memory are gigabytes out of gigabytes. GPU utilisation is the mean over every
+card. NET is the sum of each machine's default route (its busiest link where it
+has none), whatever `[ui] net` puts on the rail, because a VPN's bytes also cross
+the real link. Bytes sent from one of your machines to another are counted at both
+ends. There is no disk: fullness does not add up, and a full one is on its
+machine's own row.
+
+Press a gauge and every machine shows that reading instead of its busiest. The
+MACHINES rule says which (`gpu ✕`); press it, or the gauge again, to go back. A
+machine with no GPU says `no gpu` and draws no meter, which would read as 0%.
+
+A machine that is away is out of the sums and out of the traces' past, so a lost
+link does not look like a drop in load. COMPUTE's border then says `3 of 4
+machines`. On a short terminal the block gives up its gauges, and then itself,
+before the list gets less than four rows. On one too narrow for a COMPUTE column
+the readings go on the stage's bottom border:
+
+```
+└ CPU 42%  RAM 40%  GPU 64%  NET ↓42M ↑3.3M ───────────────┘
+```
+
+The browser draws the same block. Pointing at one of its gauges also lists how
+much of it each machine is using, largest first.
 
 **Double-click a machine or project name in FLEET to fold/unfold its children.**
 A single click selects and previews. Double-click means two nearby presses on
@@ -1928,6 +1975,7 @@ lockfile in the repo. Two consequences worth knowing:
 | BOOTH: a project row's fields and where each sits | `crates/butai-client/src/chrome/mod.rs` (`space_layout`) |
 | BOOTH: which row is the cursor's, for the drawing and the pointer alike | `crates/butai-client/src/chrome/mod.rs` (`fleet_cursor_row`) |
 | BOOTH: what the compute headline names, and when a disk gets to be it | `crates/butai-client/src/chrome/mod.rs` (`MachineRead`, `machine_read`, `machine_pressure`, `DISK_ALARM_PCT`) |
+| BOOTH: the cluster block: its sums, its rows, and what a press in COMPUTE does | `crates/butai-client/src/chrome/cluster.rs`; in the browser `web/src/logic/cluster.ts`, `web/src/pages/Cluster.tsx` |
 | BOOTH: a machine's block, its rows and its widths | `crates/butai-client/src/chrome/mod.rs` (`draw_compute`, `draw_compute_summary`, `draw_compute_block`, `compute_sub_rows`) |
 | BOOTH: which machine a press in COMPUTE lands on, and the height both sides walk | `crates/butai-client/src/chrome/mod.rs` (`compute_machine_h`, `booth_compute_machine_at`), `crates/butai-client/src/hit.rs` (`on_compute`) |
 | BOOTH: the `[+]` that opens a new workspace | `crates/butai-client/src/chrome/mod.rs` (`fleet_new_span`, `FLEET_NEW_LABEL`), `crates/butai-client/src/hit.rs` |

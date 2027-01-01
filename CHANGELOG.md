@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **1.6.0-dev.13: BOOTH shows the whole cluster's CPU, RAM, GPU and network.** With
+  two or more machines connected, COMPUTE starts with a `cluster` block, in the
+  terminal, the browser and the desktop app. CPU is busy threads out of all
+  threads, RAM and GPU memory are gigabytes out of gigabytes, GPU % is the mean of
+  every card, and network is the sum. It folds to one row like a machine does, and
+  stays folded after a restart (`[booth] folded_cluster`; in the browser, per
+  browser). Press a gauge and the machines below show that reading instead of
+  their busiest. In the browser, pointing at a gauge also lists how much each
+  machine is using. A machine that is away is left out, and the border says `3 of
+  4 machines`. A terminal too narrow for COMPUTE, or a phone, gets the readings
+  on one line.
 - **1.6.0-dev.11: Windows has an installer, and an app.** `butai-setup-<version>.exe`
   is one file to double-click. It opens butai in a window of its own (the browser
   client, in Electron), puts `butai.exe` on `PATH`, and keeps both on the same
@@ -47,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **1.6.0-dev.13: the browser client's `info` colour.** It was used by name and
+  never defined, so download traffic, a finished agent's mark, the `watch` role
+  and numbers in a diff were drawn in the plain text colour.
 - **1.6.0-dev.11: on Windows, the command that started the daemon never let go of
   its output.** Anything reading it through a pipe waited until the daemon ended.
 - **1.6.0-dev.11: on Windows, a project's terminals open in the project.** The

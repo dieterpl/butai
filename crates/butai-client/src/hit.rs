@@ -404,15 +404,16 @@ pub fn on_fleet(
     }
 }
 
-/// Which machine of BOOTH's COMPUTE column is under the pointer.
+/// What of BOOTH's COMPUTE column is under the pointer.
 ///
 /// Beside [`on_fleet`] and for its reason: the column lists every connected
 /// daemon, which only the loop can assemble.
 ///
-/// A press means one thing here — swap that machine's compact block for the
-/// SYSTEM rail's full stack — so this answers with the machine and not with a
-/// field of it. The whole block is the target, not just the `>` on the name:
-/// see `chrome::booth_compute_machine_at`, which is where that argument lives.
+/// On a machine a press means one thing — swap its summary for the SYSTEM rail's
+/// full stack — so this answers with the machine and not with a field of it. The
+/// whole block is the target, not just the `>` on the name: see
+/// `chrome::booth_compute_machine_at`, which is where that argument lives. The
+/// cluster above them answers by part, because its gauges are buttons too.
 pub fn on_compute(
     cols: u16,
     rows: u16,
@@ -420,13 +421,13 @@ pub fn on_compute(
     machines: &[chrome::MachineRow<'_>],
     x: u16,
     y: u16,
-) -> Option<usize> {
+) -> Option<chrome::cluster::ComputeHit> {
     if view.page != Page::Booth {
         return None;
     }
     let geom = chrome::page_geom(cols, rows, view);
     let c = chrome::booth_columns_of(cols, &geom, view);
-    chrome::booth_compute_machine_at(&c, machines, view, x, y)
+    chrome::cluster::compute_hit(&c, machines, view, x, y)
 }
 
 /// What a press on BOOTH's fleet list landed on. Navigation carries a *row*

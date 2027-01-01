@@ -147,7 +147,7 @@ export function Shell() {
   const [pane, setPane] = useState<Qid | null>(null);
   const [path, setPath] = useState<string | null>(null);
   const [sel, setSel] = useState(0);
-  const [folds, setFolds] = useState<Folds>(NO_FOLDS);
+  const [folds, setFolds] = useState<Folds>(() => ({ ...NO_FOLDS, cluster: load(storage()).clusterFolded }));
   const [topic, setTopic] = useState<string | undefined>(undefined);
   const [prefsRevision, setPrefsRevision] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -214,6 +214,7 @@ export function Shell() {
   // nothing when the stored value already matches, so the first render is not
   // a write.
   useEffect(() => { update(storage(), { zen }); }, [zen]);
+  useEffect(() => { update(storage(), { clusterFolded: folds.cluster }); }, [folds.cluster]);
   useEffect(() => {
     if (!layout) update(storage(), { procsHeight: procsHeight ?? 0, systemHeight: systemHeight ?? 0 });
   }, [layout]);

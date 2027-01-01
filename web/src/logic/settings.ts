@@ -47,6 +47,8 @@ export interface Settings {
   procsHeight: number;
   systemHeight: number;
   zen: boolean;
+  /// BOOTH's `cluster` block is folded to its one row.
+  clusterFolded: boolean;
   defaultAgent: string;
 }
 
@@ -71,6 +73,7 @@ export const DEFAULTS: Readonly<Settings> = Object.freeze({
   procsHeight: 0,
   systemHeight: 0,
   zen: false,
+  clusterFolded: false,
   /// "" is "ask every time". A named constant would be an agent somebody could
   /// actually be called, which is why the terminal has `ASK_EVERY_TIME` for the
   /// *label* and `None` for the value — same split here.
@@ -331,6 +334,7 @@ export function sanitize(s: Partial<Settings> | null | undefined): Settings {
   out.procsHeight = sectionHeight(out.procsHeight, PROCS_MIN);
   out.systemHeight = sectionHeight(out.systemHeight, SYSTEM_MIN);
   out.zen = !!out.zen;
+  out.clusterFolded = !!out.clusterFolded;
   out.defaultAgent = typeof out.defaultAgent === "string" ? out.defaultAgent : "";
   return out;
 }
