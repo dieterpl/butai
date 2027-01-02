@@ -3,8 +3,8 @@
 //! **Sums, not an average of percentages.** [`MachineRow`] says why: averaging
 //! four machines' CPU gives a number that is true of nothing. So each reading is
 //! added up in its own unit and only then divided. CPU is weighted by threads,
-//! RAM and GPU memory are gigabytes out of gigabytes, GPU utilisation is the
-//! mean over *cards*, and traffic is a plain sum.
+//! RAM, disks and GPU memory are gigabytes out of gigabytes, GPU utilisation is
+//! the mean over *cards*, and traffic is a plain sum.
 //!
 //! **The result is a [`SysDto`]**, as though the cluster were one machine. That
 //! is what lets its summary row, its worst reading, its colours and its traces
@@ -15,14 +15,15 @@
 //! remembered. A press on one of its gauges picks that reading, and the machines
 //! below then show it instead of each one's busiest.
 
-use butai_protocol::api::{GpuDto, NetDto, NetKind, SysDto};
+use butai_protocol::api::{DiskDto, DiskKind, GpuDto, NetDto, NetKind, SysDto};
 use ratatui::buffer::Buffer;
 use ratatui::style::Color;
 
 use super::{
-    booth_compute_machine_at, braille_trace, cap_pair, draw_net_gauge, draw_section_sep, fill_row,
-    fmt_rate, gauge_head, gauge_trace, load_role, net_ifaces, pct_of, put_str, BoothColumns, Fit,
-    Head, LRect, MachineRead, MachineRow, Pen, Theme, View, GAUGE_H, NET_GAUGE_H,
+    booth_compute_machine_at, braille_trace, cap_pair, draw_meter, draw_net_gauge,
+    draw_section_sep, fill_row, fmt_rate, gauge_head, gauge_trace, load_role, net_ifaces, pct_of,
+    put_str, BoothColumns, DiskRead, Fit, Head, LRect, MachineRead, MachineRow, Pen, Theme, View,
+    COMPUTE_METER_MIN, DISK_GAUGE_H, GAUGE_H, NET_GAUGE_H,
 };
 use crate::config::{NetMode, NetSelect};
 
@@ -40,6 +41,7 @@ pub enum Reading {
     Ram,
     Gpu,
     Net,
+    Disk,
 }
 
 impl Reading {
@@ -49,6 +51,7 @@ impl Reading {
             Reading::Ram => "RAM",
             Reading::Gpu => "GPU",
             Reading::Net => "NET",
+            Reading::Disk => "DSK",
         }
     }
 }
@@ -89,6 +92,10 @@ pub fn cluster(machines: &[MachineRow<'_>]) -> Option<Cluster> {
     let ram_total_gb = sum(&|s| s.ram_total_gb);
     let cards: Vec<&GpuDto> = up.iter().flat_map(|m| &m.sys.gpus).collect();
     let nets: Vec<&NetDto> = up.iter().filter_map(|m| machine_net(m.sys)).collect();
+    let disk = up
+        .iter()
+        .filter_map(|m| machine_disk(m.sys))
+        .reduce(|(used, total), (u, t)| (used + u, total + t));
 
     let sys = SysDto {
         cpu_pct: if all_threads > 0.0 { busy / all_threads } else { 0.0 },
@@ -131,6 +138,18 @@ pub fn cluster(machines: &[MachineRow<'_>]) -> Option<Cluster> {
                 driver: None,
             }]
         },
+        disks: disk
+            .map(|(used_gb, total_gb)| DiskDto {
+                mount: String::new(),
+                source: String::new(),
+                fstype: String::new(),
+                kind: DiskKind::Local,
+                used_gb,
+                total_gb,
+                stale: false,
+            })
+            .into_iter()
+            .collect(),
         ..SysDto::default()
     };
     Some(Cluster {
@@ -148,6 +167,33 @@ fn machine_net(sys: &SysDto) -> Option<&NetDto> {
     net_ifaces(sys, &NetSelect::Mode(NetMode::Auto)).first().map(|&i| &sys.net[i])
 }
 
+/// All of a machine's own disks, used and total, or `None` where it reports no
+/// disk. Every one of them, whatever `[ui] disks` draws on the rail, and only
+/// its own: a share would be counted again by each machine that mounts it, and
+/// by the one it lives on.
+///
+/// The daemon lists a device once. What it cannot fold is a ZFS pool, whose
+/// datasets each report the whole pool's free space, so that is added once.
+fn machine_disk(sys: &SysDto) -> Option<(f32, f32)> {
+    let (mut used, mut free) = (0.0, 0.0);
+    let mut pools: Vec<(&str, f32)> = Vec::new();
+    for d in sys.disks.iter().filter(|d| d.kind == DiskKind::Local) {
+        let avail = (d.total_gb - d.used_gb).max(0.0);
+        used += d.used_gb;
+        if d.fstype != "zfs" {
+            free += avail;
+            continue;
+        }
+        let pool = d.source.split('/').next().unwrap_or_default();
+        match pools.iter_mut().find(|(name, _)| *name == pool) {
+            Some((_, most)) => *most = most.max(avail),
+            None => pools.push((pool, avail)),
+        }
+    }
+    let total = used + free + pools.iter().map(|(_, avail)| avail).sum::<f32>();
+    (total > 0.0).then_some((used, total))
+}
+
 /// Several histories as one, lined up on their newest samples: weighted, and
 /// divided by the weights when `mean`. A shorter one is continued backwards at
 /// its first sample, which is how a single trace pads itself.
@@ -163,19 +209,23 @@ fn blend<'a>(series: impl Iterator<Item = (&'a [f32], f32)>, mean: bool) -> Vec<
 }
 
 impl Cluster {
-    /// The worst of the sums, for the folded row. No disk: fullness does not add
-    /// up across machines, and a full one is on its own machine's row already.
+    /// The worst of the sums, for the folded row. The disks are in it on a
+    /// machine's own terms: not until they are nearly full.
     pub(super) fn read(&self) -> MachineRead {
         MachineRead {
             cpu: self.sys.cpu_pct,
             ram: self.ram_pct(),
             gpu: self.sys.gpus.first().map(|g| g.pct.max(pct_of(g.mem_used_gb, g.mem_total_gb))),
-            disk: None,
+            disk: self.disk_pct().map(|pct| DiskRead { idx: 0, pct, stale: false }),
         }
     }
 
     fn ram_pct(&self) -> f32 {
         pct_of(self.sys.ram_used_gb, self.sys.ram_total_gb)
+    }
+
+    fn disk_pct(&self) -> Option<f32> {
+        self.sys.disks.first().map(|d| pct_of(d.used_gb, d.total_gb))
     }
 
     /// The gauges there is something to draw for, and how many rows each takes.
@@ -185,6 +235,7 @@ impl Cluster {
             (Reading::Ram, GAUGE_H, self.counted > 0),
             (Reading::Gpu, GAUGE_H, !self.sys.gpus.is_empty()),
             (Reading::Net, NET_GAUGE_H, !self.sys.net.is_empty()),
+            (Reading::Disk, DISK_GAUGE_H, !self.sys.disks.is_empty()),
         ]
         .into_iter()
         .filter_map(|(r, h, some)| some.then_some((r, h)))
@@ -316,6 +367,7 @@ pub(super) fn draw_gauges(
             Reading::Ram => c.ram_pct(),
             Reading::Gpu => c.sys.gpus[0].pct,
             Reading::Net => 0.0,
+            Reading::Disk => c.disk_pct().unwrap_or_default(),
         };
         let color = theme.role(load_role(pct));
         let (ident, value, hist) = match r {
@@ -336,6 +388,23 @@ pub(super) fn draw_gauges(
             Reading::Net => {
                 draw_net_gauge(buf, at, at.y, &c.sys.net[0], "", cells, theme);
                 mark_picked(buf, area, at.y, r, pick, theme);
+                continue;
+            }
+            Reading::Disk => {
+                let d = &c.sys.disks[0];
+                let value = format!("{pct:.0}% {}", cap_pair(d.used_gb, d.total_gb));
+                let w = value.chars().count() as u16;
+                let head =
+                    Head { label: r.label(), ident: "", fit: Fit::Words, value: &value, color };
+                gauge_head(buf, at, at.y, head, theme);
+                mark_picked(buf, area, at.y, r, pick, theme);
+                // A level has no trend to trace, so its one row holds a meter,
+                // as a machine's does.
+                let x = at.x + 4;
+                let meter_w = (at.x + at.width).saturating_sub(w + 1).saturating_sub(x);
+                if meter_w >= COMPUTE_METER_MIN {
+                    draw_meter(buf, x, at.y, meter_w, pct, color, theme);
+                }
                 continue;
             }
         };
@@ -418,6 +487,10 @@ pub(super) fn machine_reading(
             ),
             None => (vec![("no net".to_string(), theme.faint)], None),
         },
+        Reading::Disk => match machine_disk(sys) {
+            Some((used, total)) => level(cap_pair(used, total), pct_of(used, total)),
+            None => (vec![("no disk".to_string(), theme.faint)], None),
+        },
     }
 }
 
@@ -440,6 +513,7 @@ pub(super) fn draw_line(buf: &mut Buffer, b: LRect, c: &Cluster, theme: &Theme) 
                 (format!("↓{} ", fmt_rate(c.sys.net[0].rx_bps)), theme.info),
                 (format!("↑{}", fmt_rate(c.sys.net[0].tx_bps)), theme.accent),
             ],
+            Reading::Disk => pct(c.disk_pct().unwrap_or_default()),
         };
         // ` CPU 42% `: a space each side and one between.
         let w = 6 + value.iter().map(|(s, _)| s.chars().count() as u16).sum::<u16>();
@@ -490,6 +564,12 @@ mod tests {
         }
     }
 
+    fn disk(source: &str, kind: DiskKind, used_gb: f32, total_gb: f32) -> DiskDto {
+        let fstype = if source.starts_with("/dev/") { "ext4" } else { "zfs" }.to_string();
+        let (mount, source) = (format!("/mnt/{source}"), source.to_string());
+        DiskDto { mount, source, fstype, kind, used_gb, total_gb, stale: false }
+    }
+
     fn sys(threads: u16, cpu: f32, ram: (f32, f32)) -> SysDto {
         SysDto {
             cpu_pct: cpu,
@@ -499,6 +579,7 @@ mod tests {
             ram_total_gb: ram.1,
             ram_hist: vec![ram.0 / ram.1 * 100.0; 4],
             net: vec![net("eth0", NetKind::Wired, true, 1e6, 2e5)],
+            disks: vec![disk("/dev/sda1", DiskKind::Local, 300.0, 900.0)],
             ..Default::default()
         }
     }
@@ -538,6 +619,7 @@ mod tests {
         assert_eq!((c.sys.gpus[0].mem_used_gb, c.sys.gpus[0].mem_total_gb), (44.0, 60.0));
         assert_eq!(c.sys.gpus[0].name, "3 cards");
         close(c.sys.net[0].rx_bps / 1e6, 4.0);
+        assert_eq!((c.sys.disks[0].used_gb, c.sys.disks[0].total_gb), (1200.0, 3600.0));
         assert_eq!((c.agents, c.counted, c.machines), (11, 4, 4));
         // The traces end where the readings are.
         close(*c.sys.cpu_hist.last().unwrap(), c.sys.cpu_pct);
@@ -587,6 +669,41 @@ mod tests {
             net("eth0", NetKind::Wired, true, 6e6, 1e5),
         ];
         close(cluster(&rows(&s)).unwrap().sys.net[0].rx_bps / 1e6, 9.0);
+    }
+
+    /// A machine's own disks, all of them, and each of them once.
+    #[test]
+    fn storage_is_every_disk_a_machine_has_and_no_one_elses() {
+        let mut s = fleet();
+        s[0].disks = vec![
+            disk("/dev/nvme0n1p2", DiskKind::Local, 100.0, 900.0),
+            disk("/dev/sdb1", DiskKind::Local, 500.0, 3600.0),
+            disk("/dev/nas", DiskKind::Network, 9000.0, 9900.0),
+            disk("/dev/loop3", DiskKind::Layer, 1.0, 1.0),
+            disk("/dev/shm", DiskKind::Memory, 1.0, 40.0),
+        ];
+        assert_eq!(machine_disk(&s[0]), Some((600.0, 4500.0)));
+        // Two datasets of one pool with 700 free, and a pool of its own.
+        s[1].disks = vec![
+            disk("tank/home", DiskKind::Local, 200.0, 900.0),
+            disk("tank/vm", DiskKind::Local, 100.0, 800.0),
+            disk("fast", DiskKind::Local, 50.0, 100.0),
+        ];
+        assert_eq!(machine_disk(&s[1]), Some((350.0, 1100.0)));
+        s[2].disks.clear();
+        assert_eq!(machine_disk(&s[2]), None);
+
+        let c = cluster(&rows(&s)).unwrap();
+        assert_eq!((c.sys.disks[0].used_gb, c.sys.disks[0].total_gb), (1250.0, 6500.0));
+        // Folded, it is the cards that are worst off, until the disks are full.
+        assert_eq!(c.read().pressure().label, "GPU");
+        s.iter_mut().for_each(|s| s.disks = vec![disk("/dev/sda1", DiskKind::Local, 97.0, 100.0)]);
+        let p = cluster(&rows(&s)).unwrap().read().pressure();
+        assert_eq!((p.label, p.pct.round()), ("DSK", 97.0));
+
+        // And with none reported there is no row to draw.
+        s.iter_mut().for_each(|s| s.disks.clear());
+        assert!(cluster(&rows(&s)).unwrap().gauges().all(|(r, _)| r != Reading::Disk));
     }
 
     #[test]
@@ -672,7 +789,11 @@ mod tests {
                 if folded {
                     assert!(l.gauges.is_empty());
                 } else if height == 32 {
-                    assert_eq!(l.gauges.len(), 4);
+                    assert_eq!(l.gauges.len(), 5);
+                    // One row: its name, how full as a bar, and the numbers.
+                    let text = line(l.gauges[4].1.y);
+                    assert!(text.trim().starts_with("DSK ██"), "{text:?}");
+                    assert!(text.ends_with(" 33% 1.2/3.5T"), "{text:?}");
                 }
             }
         }
@@ -702,6 +823,7 @@ mod tests {
         ends(list(Some(Reading::Cpu)), ["6 34% 16T", "71% 32T", "22% 24T", "12% 10T"]);
         ends(list(Some(Reading::Ram)), ["33/79G", "41/126G", "58/126G", "7/16G"]);
         ends(list(Some(Reading::Net)), ["↓1.0M ↑200k"; 4]);
+        ends(list(Some(Reading::Disk)), ["300/900G"; 4]);
         let gpu = list(Some(Reading::Gpu));
         ends(gpu.clone(), ["8% 2/12G", "no gpu", "97% 42/48G", "no gpu"]);
         // Nothing to measure is not 0%: no meter, where `local` at 8% has one.
@@ -719,7 +841,7 @@ mod tests {
             draw_line(&mut b, LRect::new(0, 0, w, 4), &c, &Theme::default());
             (0..w).map(|x| b.cell((x, 3)).unwrap().symbol().to_string()).collect()
         };
-        assert_eq!(line(60).trim(), "CPU 42%  RAM 40%  GPU 64%  NET ↓4.0M ↑800k");
+        assert_eq!(line(60).trim(), "CPU 42%  RAM 40%  GPU 64%  NET ↓4.0M ↑800k  DSK 33%");
         assert_eq!(line(30).trim(), "CPU 42%  RAM 40%  GPU 64%");
         assert_eq!(line(10).trim(), "");
     }

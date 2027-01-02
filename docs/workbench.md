@@ -1144,6 +1144,7 @@ v cluster    ██████   11 GPU  73%
   NET                  ↓42M ↑3.3M
   ↓⣀⣀⣤⣤⣶⣶⣿⣶⣶⣤⣤⣀⣀⣤⣤⣶⣶⣿⣶⣶⣤⣤⣀⣤⣶⣶
   ↑⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀
+  DSK ██████████   65% 10.3/15.8T
 ├ MACHINES ─────────────── busiest ┤
 ```
 
@@ -1151,13 +1152,20 @@ It folds like a machine: a press on its name takes it to one row and back. Unlik
 a machine it starts open, and its fold is remembered, as `[booth] folded_cluster`.
 
 **It adds up; it does not average percentages.** CPU is busy threads out of all
-threads, so a 32-thread box counts for more than a 10-thread one. RAM and GPU
-memory are gigabytes out of gigabytes. GPU utilisation is the mean over every
+threads, so a 32-thread box counts for more than a 10-thread one. RAM, disks and
+GPU memory are gigabytes out of gigabytes. GPU utilisation is the mean over every
 card. NET is the sum of each machine's default route (its busiest link where it
 has none), whatever `[ui] net` puts on the rail, because a VPN's bytes also cross
 the real link. Bytes sent from one of your machines to another are counted at both
-ends. There is no disk: fullness does not add up, and a full one is on its
-machine's own row.
+ends.
+
+**DSK is every disk in every machine**, not just the three a rail draws, and
+whatever `[ui] disks` says. Network mounts are left out, since the machine a share
+lives on already counts it, and so are RAM disks, container layers and snaps. A ZFS
+pool's free space is counted once, however many datasets it has. The total can look
+fine while one disk is full, so a disk at 95% still takes over its own machine's
+row, as [below](#booth). A machine whose daemon reports no disks says `no disk`;
+on Windows that is one older than 1.6.0-dev.15.
 
 Press a gauge and every machine shows that reading instead of its busiest. The
 MACHINES rule says which (`gpu ✕`); press it, or the gauge again, to go back. A
@@ -1170,7 +1178,7 @@ before the list gets less than four rows. On one too narrow for a COMPUTE column
 the readings go on the stage's bottom border:
 
 ```
-└ CPU 42%  RAM 40%  GPU 64%  NET ↓42M ↑3.3M ───────────────┘
+└ CPU 42%  RAM 40%  GPU 64%  NET ↓42M ↑3.3M  DSK 65% ──────┘
 ```
 
 The browser draws the same block. Pointing at one of its gauges also lists how

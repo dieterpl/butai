@@ -29,7 +29,7 @@ import type { VariantProps } from "class-variance-authority";
 import type { badgeVariants } from "@/components/ui/badge";
 import type { Hint } from "@/components/HintBar";
 import type { MeterTone } from "@/components/Meter";
-import { machineNet, type Cluster, type Reading } from "@/logic/cluster.ts";
+import { machineDisk, machineNet, type Cluster, type Reading } from "@/logic/cluster.ts";
 import { AGENT_MARK, fmtGb, loadClass, procClass } from "@/logic/dom.ts";
 import { fits, keyText, type Verb } from "@/logic/verbs.ts";
 import type { QualifiedAgent } from "@/logic/events.ts";
@@ -233,7 +233,7 @@ function netGauge(n: NetDto, key: string, label: string): GaugeSpec {
   };
 }
 
-/// The cluster's gauges: the same four the terminal draws, in its words. `cpu`
+/// The cluster's gauges: the same ones the terminal draws, in its words. `cpu`
 /// says how many threads, `gpu` how many cards, and RAM its percentage beside
 /// the gigabytes, since `139/347G` is a division nobody does in their head.
 export function clusterGauges(c: Cluster): (GaugeSpec & { reading: Reading })[] {
@@ -272,6 +272,18 @@ export function clusterGauges(c: Cluster): (GaugeSpec & { reading: Reading })[] 
     });
   }
   for (const n of sys.net) out.push({ reading: "NET", ...netGauge(n, "net", "net") });
+  for (const d of sys.disks) {
+    const pct = (100 * d.used_gb) / d.total_gb;
+    // No history, so it is drawn as a bar: a level has no trend to trace.
+    out.push({
+      reading: "DSK",
+      key: "dsk",
+      label: "dsk",
+      value: pct,
+      tone: loadTone(pct),
+      text: `${num(pct)}% ${capPair(d.used_gb, d.total_gb)}`,
+    });
+  }
   return out;
 }
 
@@ -300,6 +312,10 @@ export function machineReading(sys: SysDto, r: Reading): { text: string; pct: nu
     case "NET": {
       const n = machineNet(sys);
       return { text: n ? `↓${rate(n.rx_bps)} ↑${rate(n.tx_bps)}` : "no net", pct: null };
+    }
+    case "DSK": {
+      const d = machineDisk(sys);
+      return d ? { text: capPair(d.used, d.total), pct: (100 * d.used) / d.total } : { text: "no disk", pct: null };
     }
   }
 }

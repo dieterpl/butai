@@ -180,8 +180,10 @@ releases instead of betas.
 ## Current limits
 
 - Content search skips binary files and files larger than 1 MiB.
-- CPU and RAM telemetry use Windows APIs. Network, disk, swap and temperature
-  samplers that use `/proc` or Mach are unavailable on Windows.
+- CPU, RAM and disk telemetry use Windows APIs. Network, swap and temperature
+  samplers that use `/proc` or Mach are unavailable on Windows. Disks are the
+  fixed drives: card readers, mapped network drives, `subst` letters and cloud
+  drives such as Google Drive are left out.
 - Shell rows keep their shell label because ConPTY has no Unix foreground
   process-group query. Automatic SSH handoff detection is Unix-only; use the
   host picker on Windows.

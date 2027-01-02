@@ -3,17 +3,17 @@
 // The port of `crates/butai-client/src/chrome/cluster.rs`, and the two have to
 // add up to the same numbers. **Sums, not an average of percentages**:
 // averaging four machines' CPU gives a number that is true of nothing. CPU is
-// weighted by threads, RAM and GPU memory are gigabytes out of gigabytes, GPU
-// utilisation is the mean over *cards*, and traffic is a plain sum.
+// weighted by threads, RAM, disks and GPU memory are gigabytes out of gigabytes,
+// GPU utilisation is the mean over *cards*, and traffic is a plain sum.
 //
 // The result is a `SysDto`, as though the cluster were one machine, so its worst
 // reading and its colours come from the code every machine's do.
 
-import type { GpuDto, NetDto, SysDto } from "../protocol/generated/protocol.ts";
+import type { DiskDto, GpuDto, NetDto, SysDto } from "../protocol/generated/protocol.ts";
 import { machineIsDown, type MachineRow } from "./fleet.ts";
 
 /// One of the cluster's gauges, and what the machine list can be switched to.
-export type Reading = "CPU" | "RAM" | "GPU" | "NET";
+export type Reading = "CPU" | "RAM" | "GPU" | "NET" | "DSK";
 
 export interface Cluster {
   sys: SysDto;
@@ -70,6 +70,16 @@ export function clusterOf(machines: readonly MachineRow[]): Cluster | null {
     speed_mbps: null,
     driver: null,
   };
+  const own = up.map((m) => machineDisk(m.sys)).filter((d): d is Capacity => d != null);
+  const disk: DiskDto = {
+    mount: "",
+    source: "",
+    fstype: "",
+    kind: "local",
+    used_gb: sum(own, (d) => d.used),
+    total_gb: sum(own, (d) => d.total),
+    stale: false,
+  };
   const sys: SysDto = {
     cpu_pct: threads ? sum(up, (m) => m.sys.cpu_pct * weight(m)) / threads : 0,
     cpu_temp: null,
@@ -85,9 +95,7 @@ export function clusterOf(machines: readonly MachineRow[]): Cluster | null {
     swap_total_gb: 0,
     gpus: cards.length ? [gpu] : [],
     net: nets.length ? [net] : [],
-    // Fullness does not add up across machines, and a full disk is on its own
-    // machine's row already.
-    disks: [],
+    disks: own.length ? [disk] : [],
     containers: [],
     stacks: [],
   };
@@ -108,6 +116,28 @@ export function machineNet(sys: SysDto): NetDto | null {
   const links = (sys.net || []).filter((n) => n.carrier && !plumbing.includes(n.kind));
   links.sort((a, b) => Number(b.default_route) - Number(a.default_route) || busy(b) - busy(a));
   return links[0] ?? null;
+}
+
+export interface Capacity { used: number; total: number }
+
+/// All of a machine's own disks, or `null` where it reports none. Only its own:
+/// a share would be counted again by each machine that mounts it, and by the one
+/// it lives on.
+///
+/// The daemon lists a device once. What it cannot fold is a ZFS pool, whose
+/// datasets each report the whole pool's free space, so that is added once.
+export function machineDisk(sys: SysDto): Capacity | null {
+  let used = 0, free = 0;
+  const pools = new Map<string, number>();
+  for (const d of (sys.disks || []).filter((d) => d.kind === "local")) {
+    const avail = Math.max(0, d.total_gb - d.used_gb);
+    used += d.used_gb;
+    if (d.fstype !== "zfs") { free += avail; continue; }
+    const pool = d.source.split("/")[0]!;
+    pools.set(pool, Math.max(pools.get(pool) ?? 0, avail));
+  }
+  const total = used + free + sum([...pools.values()], (avail) => avail);
+  return total > 0 ? { used, total } : null;
 }
 
 /// Several histories as one, lined up on their newest samples: weighted, and
@@ -147,6 +177,10 @@ export function clusterSplit(machines: readonly MachineRow[], r: Reading): Part[
       return [{ label, used: (sys.cpu_pct * (total ?? 1)) / 100, total, net: null }];
     }
     if (r === "RAM") return [{ label, used: sys.ram_used_gb, total: sys.ram_total_gb, net: null }];
+    if (r === "DSK") {
+      const disk = machineDisk(sys);
+      return disk ? [{ label, ...disk, net: null }] : [];
+    }
     if (r === "GPU") {
       const gpus = sys.gpus || [];
       if (!gpus.length) return [];

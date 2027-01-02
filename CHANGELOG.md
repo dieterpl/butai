@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **1.6.0-dev.15: BOOTH's `cluster` block shows storage.** A DSK row with how full
+  all your disks are together, as a bar and as terabytes out of terabytes, in the
+  terminal, the browser and the desktop app. It counts every disk in every connected
+  machine; network shares are left out, so nothing is counted twice. Press it and each
+  machine shows its own total; in the browser, point at it for the split.
+- **1.6.0-dev.15: a Windows PC reports its disks**, so they are in that total and get
+  their own DSK rows. The PC needs this version; until then it says `no disk`.
 - **1.6.0-dev.14: butai updates itself on Windows.** `butai update` and the question
   at launch work there, and so does updating a Windows PC from another computer. The
   desktop app looks for a new version at start and once a day, asks, and installs

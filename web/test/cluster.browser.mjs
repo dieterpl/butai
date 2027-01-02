@@ -10,18 +10,19 @@ let browser;
 const errors = [];
 const wave = (v, by) => Array.from({ length: 80 }, (_, i) => Math.max(0, v + by * Math.sin(i / 5)));
 const gpu = (pct, mem_used_gb, mem_total_gb) => ({ pct, mem_used_gb, mem_total_gb, hist: wave(pct, 3), name: "RTX 4090", temp_c: null, power_w: null });
-const system = (threads, cpu, used, total, rx, tx, gpus = []) => ({
+const system = (threads, cpu, used, total, rx, tx, disks, gpus = []) => ({
   cpu_pct: cpu, cpu_temp: 50, cpu_hist: wave(cpu, 9), cpu_model: "Test CPU", cpu_cores: threads / 2, cpu_threads: threads,
   ram_used_gb: used, ram_total_gb: total, ram_hist: wave((used / total) * 100, 1), swap_used_gb: 0, swap_total_gb: 0, gpus,
   net: [{ name: "eth0", kind: "wired", carrier: true, default_route: true, speed_mbps: 1000, driver: null, rx_bps: rx, tx_bps: tx, rx_hist: wave(rx, rx / 2), tx_hist: wave(tx, tx / 2) }],
-  disks: [], containers: [], stacks: [],
+  disks: disks.map(([u, t], i) => ({ mount: i ? `/data${i}` : "/", source: `/dev/sd${i}`, fstype: "ext4", kind: "local", used_gb: u, total_gb: t, stale: false })),
+  containers: [], stacks: [],
 });
 const daemon = (key, sys) => ({ key, label: key, socket: `/${key}.sock`, primary: key === "local", source: "test", error: null, system: sys });
 const fleet = [
-  daemon("local", system(16, 34, 33, 79, 1.2e6, 2.1e5, [gpu(8, 2, 12)])),
-  daemon("build-01", system(32, 71, 41, 126, 38e6, 2.4e6)),
-  daemon("gpu-box", system(24, 22, 58, 126, 3.1e6, 6.4e5, [gpu(97, 22, 24), gpu(88, 20, 24)])),
-  daemon("mini", system(10, 12, 7, 16, 9e4, 3e4)),
+  daemon("local", system(16, 34, 33, 79, 1.2e6, 2.1e5, [[412, 916], [2600, 3667]], [gpu(8, 2, 12)])),
+  daemon("build-01", system(32, 71, 41, 126, 38e6, 2.4e6, [[1500, 1863]])),
+  daemon("gpu-box", system(24, 22, 58, 126, 3.1e6, 6.4e5, [[610, 1863], [5200, 7452]], [gpu(97, 22, 24), gpu(88, 20, 24)])),
+  daemon("mini", system(10, 12, 7, 16, 9e4, 3e4, [[180, 460]])),
 ];
 const agent = (pane, title) => ({ pane, title, state: "idle", exited: null, question: false, started_ms: 0, unread: false });
 const changes = { branch: "main", ahead: 0, behind: 0, upstream: null, state: "clean", conflicted: [], unstaged: [], staged: [], recent_commits: [] };
@@ -69,6 +70,8 @@ try {
   await says("RAM", /ram 40% 139\/347G/);
   await says("GPU", /gpu 3 cards 64% 44\/60G/);
   await says("NET", /net ↓42\.4M ↑3\.3M/);
+  await says("DSK", /dsk 65% 10\.3\/15\.8T/);
+  assert.equal(Math.round(await gauge("DSK").getByRole("progressbar").getAttribute("aria-valuenow")), 65);
   assert.match(await machine("gpu-box").innerText(), /GPU 97%/);
   await page.getByText("4 machines", { exact: true }).waitFor();
   await shot(page, "web-open");
@@ -79,6 +82,17 @@ try {
   await split.waitFor();
   assert.match((await split.innerText()).replace(/\s+/g, " "), /build-01 22\.7\/32T local 5\.4\/16T gpu-box 5\.3\/24T mini 1\.2\/10T/);
   await shot(page, "web-hover");
+
+  await page.mouse.move(5, 5, { steps: 5 }); // off the first one, as a hand would
+  await gauge("DSK").hover();
+  const disks = page.locator('[data-cluster-split="DSK"]').first();
+  await disks.waitFor();
+  assert.match((await disks.innerText()).replace(/\s+/g, " "), /gpu-box 5\.7\/9\.1T local 2\.9\/4\.5T build-01 1\.5\/1\.8T mini 180\/460G/);
+  await shot(page, "web-disk-hover");
+  await gauge("DSK").click();
+  assert.match(await machine("build-01").innerText(), /1\.5\/1\.8T/);
+  await shot(page, "web-disk");
+  await gauge("DSK").click();
 
   // Pressing one switches the machines to it, and again switches them back.
   await gauge("GPU").click();
@@ -122,10 +136,15 @@ try {
   const phone = await booth(fleet, { width: 390, height: 800 });
   const line = phone.locator("[data-cluster-line]");
   await line.waitFor();
-  assert.match((await line.innerText()).replace(/\s+/g, " "), /CPU 42% RAM 40% GPU 64% NET ↓42\.4M ↑3\.3M/);
-  const box = await line.evaluate((e) => [e.scrollWidth, e.clientWidth]);
-  assert.ok(box[0] <= box[1], `the line is cut off: ${box}`);
+  assert.match((await line.innerText()).replace(/\s+/g, " "), /CPU 42% RAM 40% GPU 64% NET ↓42\.4M ↑3\.3M DSK 65%/);
+  const box = () => line.evaluate((e) => [e.scrollWidth, e.clientWidth, e.clientHeight]);
+  const [wide, room, height] = await box();
+  assert.ok(wide <= room, `the line is cut off: ${wide} of ${room}`);
   await shot(phone, "web-phone");
+  await phone.setViewportSize({ width: 340, height: 700 });
+  const small = await box();
+  assert.ok(small[0] <= small[1] && small[2] > height, `a second line, not a cut one: ${small}`);
+  await shot(phone, "web-phone-small");
 
   assert.deepEqual(errors, []);
   console.log("cluster: ok");

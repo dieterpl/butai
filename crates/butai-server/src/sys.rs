@@ -945,10 +945,7 @@ async fn statvfs_sweep(mounts: Vec<String>) -> Vec<Option<(f32, f32)>> {
             #[cfg(unix)]
             let cap = rustix::fs::statvfs(m.as_str()).ok().as_ref().and_then(vfs_gb);
             #[cfg(windows)]
-            let cap = {
-                let _ = m;
-                None
-            };
+            let cap = drive_gb(m);
             // The sampler stopped waiting; nothing left to report to.
             if tx.send((i, cap)).is_err() {
                 return;
@@ -1161,8 +1158,84 @@ fn mount_table() -> Vec<(String, String, String, DiskKind)> {
     )
 }
 
+/// The fixed drives of a Windows machine, each as `C:`, with its volume's
+/// permanent name for a source.
+///
+/// Fixed ones only. An empty card reader can answer a question about its size
+/// with a dialog on the desktop, and a mapped drive is another machine's disk.
+///
+/// The mount manager has to know the volume too. It knows every real one, and it
+/// does not know a `subst` letter or a cloud drive, which both call themselves
+/// fixed and both answer with the size of a disk that is already in the list.
+#[cfg(windows)]
+fn mount_table() -> Vec<(String, String, String, DiskKind)> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+    };
+    const DRIVE_FIXED: u32 = 3;
+    let text =
+        |buf: &[u16]| String::from_utf16_lossy(buf.split(|&c| c == 0).next().unwrap_or_default());
+    // SAFETY: no arguments, and the answer is a plain bit mask, 0 for a failure.
+    let mask = unsafe { GetLogicalDrives() };
+    ('A'..='Z')
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+        .filter_map(|(_, letter)| {
+            let mount = format!("{letter}:");
+            let root = drive_root(&mount);
+            let (mut volume, mut fstype) = ([0u16; 64], [0u16; 261]);
+            // SAFETY: `root` is NUL-terminated, each buffer is passed with its
+            // own length, and every pointer that is null is documented optional.
+            unsafe {
+                let (name, len) = (volume.as_mut_ptr(), volume.len() as u32);
+                if GetDriveTypeW(root.as_ptr()) != DRIVE_FIXED
+                    || GetVolumeNameForVolumeMountPointW(root.as_ptr(), name, len) == 0
+                {
+                    return None;
+                }
+                // A failure leaves it empty, which is what is then known.
+                let (name, len) = (fstype.as_mut_ptr(), fstype.len() as u32);
+                GetVolumeInformationW(
+                    root.as_ptr(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    name,
+                    len,
+                );
+            }
+            Some((text(&volume), mount, text(&fstype), DiskKind::Local))
+        })
+        .collect()
+}
+
+/// `C:` as the root directory Windows wants it spelled as, NUL-terminated.
+#[cfg(windows)]
+fn drive_root(mount: &str) -> Vec<u16> {
+    format!("{mount}\\\0").encode_utf16().collect()
+}
+
+/// A drive as `(used, total)` GiB. Available to this user, as [`vfs_gb`] has it.
+#[cfg(windows)]
+fn drive_gb(mount: &str) -> Option<(f32, f32)> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let (mut avail, mut total) = (0u64, 0u64);
+    // SAFETY: a NUL-terminated path, two live integers, and an optional null.
+    let ok = unsafe {
+        let root = drive_root(mount);
+        GetDiskFreeSpaceExW(root.as_ptr(), &mut avail, &mut total, std::ptr::null_mut())
+    };
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    (ok != 0 && total > 0)
+        .then(|| (total.saturating_sub(avail) as f64 / gib, total as f64 / gib))
+        .map(|(used, total)| (used as f32, total as f32))
+}
+
 /// Platforms with no mount-table reader yet: the rail simply has no disks.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn mount_table() -> Vec<(String, String, String, DiskKind)> {
     Vec::new()
 }
@@ -1476,12 +1549,12 @@ mod tests {
     /// is: what this pins down is that the reader parses its source and drops
     /// what has no capacity, not that CI has a particular disk.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn every_mount_reported_has_a_capacity() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut hung = HashMap::new();
         let disks = rt.block_on(read_disks(&[], &mut hung));
-        if disks.is_empty() {
+        if disks.is_empty() && cfg!(not(windows)) {
             return; // nothing mounted this test can say anything about
         }
         for d in &disks {
@@ -1494,7 +1567,8 @@ mod tests {
             assert!(pair[0].total_gb >= pair[1].total_gb, "the list is not largest-first");
         }
         // A machine that has any filesystem at all has a root one.
-        assert!(disks.iter().any(|d| d.mount == "/"), "no root filesystem");
+        let root = if cfg!(windows) { "C:" } else { "/" };
+        assert!(disks.iter().any(|d| d.mount == root), "no root filesystem");
     }
 
     /// One disk is one row, however many places it is mounted.

@@ -109,7 +109,7 @@ jobs:
       - name: Native workspace search
         run: cargo test -p butai-server search::tests
       - name: Native system telemetry
-        run: cargo test -p butai-server sys::tests::cpu_and_ram_readable -- --exact
+        run: cargo test -p butai-server --lib -- --exact sys::tests::cpu_and_ram_readable sys::tests::every_mount_reported_has_a_capacity
       - name: Background service over SSH, and piped output
         run: cargo test -p butai service
       - name: Desktop app

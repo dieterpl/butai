@@ -20,7 +20,7 @@ import { cn } from "@/lib/utils";
 import { clusterSplit, type Cluster, type Part, type Reading } from "@/logic/cluster.ts";
 import { machinePressure, type MachineRow } from "@/logic/fleet.ts";
 
-import { clusterGauges, loadTone, num, rate } from "./parts.ts";
+import { capPair, clusterGauges, loadTone, num, rate } from "./parts.ts";
 
 /// `↓42M ↑3.3M`, each half in its direction's colour; anything else as it is.
 function Words({ text }: { text: string }) {
@@ -58,10 +58,12 @@ const OF: Record<Reading, string> = {
   RAM: "in use",
   GPU: "memory in use",
   NET: "down and up",
+  DSK: "in use",
 };
 
 function amount(r: Reading, p: Part): ReactNode {
   if (p.net) return <Words text={`↓${rate(p.net.rx_bps)} ↑${rate(p.net.tx_bps)}`} />;
+  if (r === "DSK") return capPair(p.used, p.total ?? 0);
   // No thread count, so no number of busy threads either: its percentage.
   if (p.total == null) return `${num(p.used * 100)}%`;
   return <>{p.used.toFixed(1)}<span className="text-dim">/{num(p.total)}{r === "CPU" ? "T" : "G"}</span></>;
@@ -168,11 +170,12 @@ export function MachinesRule({ pick, onPick }: { pick: Reading | null; onPick: (
   );
 }
 
-/// The cluster on one line, for a screen with no COMPUTE column.
+/// The cluster on one line, for a screen with no COMPUTE column. Two on a phone
+/// too narrow for all five readings, rather than the last of them cut off.
 export function ClusterLine({ c, className }: { c: Cluster; className?: string }) {
   const tone = { ok: "text-ok", warn: "text-warn", bad: "text-bad" } as Record<string, string>;
   return (
-    <div data-cluster-line className={cn("flex h-row shrink-0 items-center gap-x-2 overflow-hidden whitespace-nowrap px-1 font-mono text-13", className)}>
+    <div data-cluster-line className={cn("flex min-h-row shrink-0 flex-wrap items-center gap-x-2 whitespace-nowrap px-1 font-mono text-12", className)}>
       {clusterGauges(c).map((g) => (
         <span key={g.key}>
           <span className="text-dim">{g.reading}</span>{" "}
