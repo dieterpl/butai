@@ -12,7 +12,11 @@ files:
 extraResources:
   - from: ../web/dist
     to: web
+  # The tray's. Every size in it is drawn from `../assets/favicon.svg`.
+  - from: assets/icon.ico
+    to: icon.ico
 win:
+  icon: assets/icon.ico
   target: [{ target: nsis, arch: [x64] }]
   # Not `butai.exe`: that name is the command line's, and both can be on PATH.
   executableName: butai-desktop
@@ -24,5 +28,7 @@ nsis:
   perMachine: false
   artifactName: butai-setup-${version}.exe
   shortcutName: butai
+  # Also put back by running the installer again, but never by an update.
+  createDesktopShortcut: always
   include: assets/installer.nsh
 publish: null

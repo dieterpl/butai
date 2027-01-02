@@ -220,6 +220,7 @@ const CATEGORY: Readonly<Record<VerbId, Category>> = {
   Fold: "view", FoldAll: "view",
   Down: "view", Up: "view", First: "view", Last: "view", Open: "view",
   NewAgent: "agent", PickAgent: "agent", NewShell: "agent", Restart: "agent", Ack: "agent",
+  Worktrees: "git", MoveAgent: "agent",
   Kill: "danger",
   Stage: "git", Unstage: "git", Diff: "git",
   ResolveOurs: "git", ResolveTheirs: "git", ResolveDone: "git",

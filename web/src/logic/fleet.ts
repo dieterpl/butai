@@ -25,7 +25,8 @@
 // mistake has to render nothing rather than render the wrong machine's agent.
 
 import type { QualifiedAgent, QualifiedWorkspace, Qid } from "./events.ts";
-import type { SysDto } from "../protocol/generated/protocol.ts";
+import type { CheckoutDto, SysDto } from "../protocol/generated/protocol.ts";
+import { projectKey, projectsOf, treeName, treeNote } from "./worktrees.ts";
 
 /// A workspace as the client holds it — the qualified detail, ids and all.
 export type Workspace = QualifiedWorkspace;
@@ -58,7 +59,18 @@ export interface AgentRow {
 /// What a fleet row is. Headers are in the same list as agents so the drawing
 /// and the cursor walk one sequence and cannot disagree about which row is
 /// which — the bug every "draw it twice" list eventually has.
-export const HomeRowKind = Object.freeze({ Machine: "machine", Space: "space", Agent: "agent" } as const);
+///
+/// A `Project` heads a repository with more than one checkout open, and each of
+/// them is then a `Space` one step further in. One with a single checkout has no
+/// such row: its `Space` is the project. `Closed` is the line under either that
+/// says how many more worktrees are on disk.
+export const HomeRowKind = Object.freeze({
+  Machine: "machine",
+  Project: "project",
+  Space: "space",
+  Agent: "agent",
+  Closed: "closed",
+} as const);
 
 /// One project on one machine — *including* the ones with nothing running.
 ///
@@ -79,6 +91,12 @@ export interface SpaceRow {
   /// The agent `+` starts here: the project's own `[agents] autostart`, then
   /// the client's pin. See `preferredAgent`.
   preferred: string | null;
+  /// Which checkout of which repository it is, when it is one.
+  checkout: CheckoutDto | null;
+  /// Its name among its project's worktrees: the branch.
+  tree: string;
+  /// Files changed and commits not pushed there, or "".
+  note: string;
 }
 
 /// A row of the fleet column: a machine header, a project header, or an agent.
@@ -90,8 +108,26 @@ export type HomeRow =
       agents: number;
       folded: boolean;
     }
-  | { kind: typeof HomeRowKind.Space; space: SpaceRow; machine: string; folded: boolean }
-  | { kind: typeof HomeRowKind.Agent; row: AgentRow; sel: number };
+  | {
+      kind: typeof HomeRowKind.Project;
+      /// Its key in [`Folds.projects`].
+      key: string;
+      name: string;
+      /// Its open checkouts, the main one first: what `+` and `open` act on.
+      trees: SpaceRow[];
+      machine: string;
+      folded: boolean;
+    }
+  | {
+      kind: typeof HomeRowKind.Space;
+      space: SpaceRow;
+      machine: string;
+      folded: boolean;
+      /// It is one worktree of the project row above it.
+      tree: boolean;
+    }
+  | { kind: typeof HomeRowKind.Closed; space: SpaceRow; count: number; tree: boolean }
+  | { kind: typeof HomeRowKind.Agent; row: AgentRow; sel: number; tree: boolean };
 
 /// What HOME has folded away, and which machines have their gauges out.
 ///
@@ -103,6 +139,8 @@ export type HomeRow =
 export interface Folds {
   machines: ReadonlySet<string>;
   spaces: ReadonlySet<Qid>;
+  /// Projects whose worktrees are folded away, by [`projectKey`].
+  projects: ReadonlySet<string>;
   expanded: ReadonlySet<string>;
   /// COMPUTE's `cluster` block is down to its one row. It starts open.
   cluster: boolean;
@@ -112,6 +150,7 @@ export interface Folds {
 export const NO_FOLDS: Folds = Object.freeze({
   machines: new Set<string>(),
   spaces: new Set<Qid>(),
+  projects: new Set<string>(),
   expanded: new Set<string>(),
   cluster: false,
 });
@@ -241,6 +280,9 @@ export function fleetSpaces(
         // in the file it already has for exactly that, which lives with the
         // project and travels to the machine it runs on.
         preferred: preferredAgent(w, pinned),
+        checkout: w.checkout ?? null,
+        tree: w.checkout ? treeName(w.checkout) : w.name,
+        note: treeNote(w),
       });
     }
   }
@@ -264,7 +306,8 @@ export function preferredAgent(
 /// see `homeSelected` and `homePreview`.
 ///
 /// Driven by the machine and project lists rather than by the agents, so an
-/// empty project and a machine with nothing open both have a row. Folding is a
+/// empty project and a machine with nothing open both have a row. Worktrees of
+/// one repository stand together where the first of them was. Folding is a
 /// filter over that order and never a second ordering: a folded row is simply
 /// not emitted, and the rows around it keep the positions they had.
 export function homeRows(
@@ -285,13 +328,28 @@ export function homeRows(
       folded,
     });
     if (folded) continue;
-    for (const space of mine) {
-      const shut = folds.spaces.has(space.ws);
-      out.push({ kind: HomeRowKind.Space, space, machine: m.label, folded: shut });
-      if (shut) continue;
-      space.agents.forEach((row, i) => {
-        out.push({ kind: HomeRowKind.Agent, row, sel: space.first + i });
-      });
+    for (const trees of projectsOf(mine.map((s) => ({ ...s, id: s.ws })))) {
+      const main = trees[0]!;
+      const tree = trees.length > 1;
+      if (tree) {
+        const key = projectKey(main);
+        const shut = folds.projects.has(key);
+        const name = main.checkout?.project ?? main.name;
+        out.push({ kind: HomeRowKind.Project, key, name, trees, machine: m.label, folded: shut });
+        if (shut) continue;
+      }
+      for (const space of trees) {
+        const shut = folds.spaces.has(space.ws);
+        out.push({ kind: HomeRowKind.Space, space, machine: m.label, folded: shut, tree });
+        if (shut) continue;
+        space.agents.forEach((row, i) => {
+          out.push({ kind: HomeRowKind.Agent, row, sel: space.first + i, tree });
+        });
+      }
+      const count = main.checkout?.closed.length ?? 0;
+      if (count && (tree || !folds.spaces.has(main.ws))) {
+        out.push({ kind: HomeRowKind.Closed, space: main, count, tree });
+      }
     }
   }
   return out;
@@ -314,19 +372,21 @@ export function homePreview(rows: readonly HomeRow[], sel: number): number | nul
   const row = rows[sel];
   if (!row) return null;
   if (row.kind === HomeRowKind.Agent) return row.sel;
-  if (row.kind === HomeRowKind.Machine) return null;
+  if (row.kind === HomeRowKind.Machine || row.kind === HomeRowKind.Closed) return null;
   let best: number | null = null;
   let rank = Infinity;
-  row.space.agents.forEach((a, i) => {
-    const r = trayRank(a.agent);
-    // Strictly better, so a tie keeps fleet order — the pick decides which of a
-    // project's screens you see, and one that re-broke its ties every tick
-    // would flick between two agents while you read.
-    if ((r === null ? Infinity : r) < rank) {
-      rank = r === null ? Infinity : r;
-      best = row.space.first + i;
-    }
-  });
+  for (const space of row.kind === HomeRowKind.Project ? row.trees : [row.space]) {
+    space.agents.forEach((a, i) => {
+      const r = trayRank(a.agent);
+      // Strictly better, so a tie keeps fleet order — the pick decides which of a
+      // project's screens you see, and one that re-broke its ties every tick
+      // would flick between two agents while you read.
+      if ((r === null ? Infinity : r) < rank) {
+        rank = r === null ? Infinity : r;
+        best = space.first + i;
+      }
+    });
+  }
   return best;
 }
 
@@ -340,6 +400,8 @@ export function toggleAllSpaces(folds: Folds, spaces: readonly SpaceRow[]): Fold
   return {
     machines: new Set<string>(),
     spaces: allShut ? new Set<Qid>() : new Set<Qid>(every),
+    // A worktree's row is what is left of it once its chats are folded.
+    projects: new Set<string>(),
     expanded: folds.expanded,
     cluster: folds.cluster,
   };

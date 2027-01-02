@@ -79,6 +79,8 @@ export const VerbId = Object.freeze(ids([
   "Down", "Up", "First", "Last", "Open",
   // The left rail.
   "NewAgent", "PickAgent", "NewShell", "Restart", "Kill", "Ack",
+  // Worktrees of a project, and listing an agent under another one of them.
+  "Worktrees", "MoveAgent",
   // The changes rail — file rows.
   "Stage", "Unstage", "Diff",
   // The changes rail — conflict rows. None of these has a key anywhere else.
@@ -526,6 +528,8 @@ const HOME: readonly Verb[] = Object.freeze([
   // carries. `?` is where all three are written down.
   quiet("z", "fold", VerbId.Fold),
   quiet("Z", "fold all", VerbId.FoldAll),
+  quiet("w", "worktree", VerbId.Worktrees),
+  quiet("M", "move", VerbId.MoveAgent),
   quiet("tab", "the preview", VerbId.FocusCycle),
   quiet("?", "keys", VerbId.Help),
 ]);
@@ -569,6 +573,8 @@ export function agentsVerbs(pinned?: boolean): readonly Verb[] {
   return pinned ? AGENTS_PINNED : AGENTS;
 }
 const AGENTS_TAIL: Verb[] = [
+  quiet("w", "worktree", VerbId.Worktrees),
+  quiet("M", "move", VerbId.MoveAgent),
   quiet("enter", "open", VerbId.Open),
   quiet("j", "down", VerbId.Down),
   quiet("k", "up", VerbId.Up),
@@ -1197,6 +1203,7 @@ export const TARGETS = Object.freeze({
   "home.tray": t("HOME", [VerbId.Down, VerbId.Up]),
   "home.closeChat": t("HOME", [VerbId.Kill]),
   "home.open": t("HOME", [VerbId.OpenAgent]),
+  "home.trees": t("HOME", [VerbId.Worktrees]),
 
   // -- AGENTS --------------------------------------------------------------
   // Two buttons only while an agent is pinned, because that is the only state
@@ -1208,6 +1215,7 @@ export const TARGETS = Object.freeze({
   "agents.row": t("AGENTS", [VerbId.FocusAgents, VerbId.Down, VerbId.Up, VerbId.Open]),
   "agents.ack": t("AGENTS", [VerbId.Ack]),
   "agents.kill": t("AGENTS", [VerbId.Kill]),
+  "agents.trees": t("AGENTS", [VerbId.Worktrees]),
 
   // -- PROCESSES -----------------------------------------------------------
   "procs.new": t("PROCESSES", [VerbId.NewShell]),

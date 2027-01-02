@@ -44,6 +44,7 @@ import { clusterOf, countLabel, type Reading } from "@/logic/cluster.ts";
 import type { TermTheme } from "@/logic/palette.ts";
 import { roleTone, knownLabels, labelsOf, roleOf, toggleLabel, type Tags } from "@/logic/tags.ts";
 import { homeVerbs } from "@/logic/verbs.ts";
+import { notOpen } from "@/logic/worktrees.ts";
 
 import { ClusterBlock, ClusterLine, MachinesRule, SummaryRow } from "./Cluster.tsx";
 import { MARK_TONE, SCROLLER, agentMark, hints, loadTone, machineReading, num, sysGauges } from "./parts.ts";
@@ -88,6 +89,10 @@ export interface HomeCallbacks {
   /// Close that workspace, and everything running in it. Asks first — this is
   /// the one press on the page that takes something away.
   close(space: SpaceRow): void;
+  /// Open the WORKTREE window on this project.
+  worktrees(space: SpaceRow): void;
+  /// List this chat under another worktree of its project. Asks which.
+  move(row: AgentRow): void;
   /// End this exact chat, using its own workspace and machine.
   closeChat(row: AgentRow): void;
   /// Replace a chat's role and labels. Both together, because that is what the
@@ -241,7 +246,57 @@ function Tray({
   );
 }
 
-/// Machine header, project row, then that project's agents — one sequence,
+/// The `v` or `>` in front of a project or a worktree. Folding and travelling
+/// are controls of their own, so a press on the row itself cannot unexpectedly
+/// hide its chats or throw the user into another workspace.
+function Fold({ shut, what, onFold }: { shut: boolean; what: string; onFold: () => void }) {
+  return (
+    <button
+      type="button"
+      className="shrink-0 pl-1 font-mono text-dim hover:text-foreground"
+      title={`${shut ? "Show" : "Hide"} ${what}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        onFold();
+      }}
+    >
+      └─ {shut ? ">" : "v"}
+    </button>
+  );
+}
+
+/// Go there, and start an agent there.
+function SpaceButtons({ space, name, on }: { space: SpaceRow; name: string; on: HomeCallbacks }) {
+  return (
+    <>
+      <Button
+        size="sm"
+        variant="ghost"
+        title={`Open ${name}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          on.go(space.ws);
+        }}
+      >
+        open
+      </Button>
+      <Button
+        size="sm"
+        variant="ghost"
+        title={space.preferred ? `Start ${space.preferred} in ${name} (a)` : `Start an agent in ${name} (a)`}
+        onClick={(e) => {
+          e.stopPropagation();
+          on.start(space);
+        }}
+      >
+        {space.preferred ? `+ ${space.preferred}` : "+"}
+      </Button>
+    </>
+  );
+}
+
+/// Machine header, project row, its worktrees when it has more than one open,
+/// then the agents in each — one sequence,
 /// headers included, exactly as `homeRows` builds it, so the drawing and the
 /// cursor cannot disagree about which row is which.
 function FleetList({
@@ -300,14 +355,69 @@ function FleetList({
             </Row>
           );
         }
+        if (r.kind === HomeRowKind.Project) {
+          const main = r.trees[0]!;
+          return (
+            <Row
+              key={`p${r.key}`}
+              compact
+              selected={i === sel}
+              data-home-row={i}
+              data-project={r.name}
+              onSelect={() => on.walk(i)}
+              onKeyDown={(e) => {
+                if (e.target === e.currentTarget && e.key === "Enter") {
+                  e.preventDefault();
+                  on.go(main.ws);
+                }
+              }}
+            >
+              <Fold
+                shut={r.folded}
+                what={`worktrees of ${r.name}`}
+                onFold={() => {
+                  on.walk(i);
+                  on.fold({ ...folds, projects: toggleFold(folds.projects, r.key) });
+                }}
+              />
+              <span className="min-w-0 truncate text-project">{r.name}</span>
+              <span className="shrink-0 text-dim">{r.trees.length} worktrees</span>
+              <span className="flex-1" />
+              <SpaceButtons space={main} name={r.name} on={on} />
+            </Row>
+          );
+        }
+        if (r.kind === HomeRowKind.Closed) {
+          return (
+            <Row
+              key={`c${r.space.ws}`}
+              compact
+              indent={r.tree ? 1 : 0}
+              selected={i === sel}
+              data-home-row={i}
+              data-trees="closed"
+              onSelect={() => {
+                on.walk(i);
+                on.worktrees(r.space);
+              }}
+              title="Open one, or make a new one (w)"
+            >
+              <span className={cn("shrink-0 font-mono text-dim", r.tree ? "pl-1" : "pl-2")}>└─</span>
+              <span className="min-w-0 truncate text-dim">{notOpen(r.count, r.tree)}</span>
+            </Row>
+          );
+        }
         if (r.kind === HomeRowKind.Space) {
           const space = r.space;
+          const name = r.tree ? space.tree : space.name || String(space.ws);
           return (
             <Row
               key={`s${space.ws}${i}`}
               compact
+              indent={r.tree ? 1 : 0}
               selected={i === sel}
               data-home-row={i}
+              {...(r.tree ? { "data-tree": name } : { "data-project": name })}
               // Selecting a project previews it. Folding and travelling are
               // explicit controls, so a broad row click cannot unexpectedly
               // hide its chats or throw the user into another workspace.
@@ -319,47 +429,19 @@ function FleetList({
                 }
               }}
             >
-              <button
-                type="button"
-                className="shrink-0 pl-1 font-mono text-dim hover:text-foreground"
-                title={r.folded ? `Show chats in ${space.name}` : `Hide chats in ${space.name}`}
-                onClick={(e) => {
-                  e.stopPropagation();
+              <Fold
+                shut={r.folded}
+                what={`chats in ${name}`}
+                onFold={() => {
                   on.walk(i);
                   on.fold({ ...folds, spaces: toggleFold(folds.spaces, space.ws) });
                 }}
-              >
-                └─ {r.folded ? ">" : "v"}
-              </button>
-              <span className="min-w-0 truncate">{space.name || String(space.ws)}</span>
-              {!space.agents.length ? <span className="shrink-0 text-dim">no agents</span> : null}
+              />
+              <span className={cn("min-w-0 truncate", r.tree ? "text-worktree" : "text-project")}>{name}</span>
+              {r.tree && space.note ? <span className="shrink-0 text-warn">{space.note}</span> : null}
+              {!space.agents.length && !(r.tree && space.note) ? <span className="shrink-0 text-dim">no agents</span> : null}
               <span className="flex-1" />
-              <Button
-                size="sm"
-                variant="ghost"
-                title={`Open ${space.name}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  on.go(space.ws);
-                }}
-              >
-                open
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                title={
-                  space.preferred
-                    ? `Start ${space.preferred} in ${space.name} (a)`
-                    : `Start an agent in ${space.name} (a)`
-                }
-                onClick={(e) => {
-                  e.stopPropagation();
-                  on.start(space);
-                }}
-              >
-                {space.preferred ? `+ ${space.preferred}` : "+"}
-              </Button>
+              <SpaceButtons space={space} name={name} on={on} />
               {/* On the cursor's row only, which is the tab bar's rule for its
                   own `[x]` and for the same reason: this ends a workspace and
                   everything running in it, so a press that lands on it has to
@@ -369,7 +451,7 @@ function FleetList({
                   size="sm"
                   variant="ghost"
                   className="text-bad"
-                  title={`Close ${space.name} and kill what is running in it (x)`}
+                  title={`Close ${name} and kill what is running in it (x)`}
                   onClick={(e) => {
                     e.stopPropagation();
                     on.close(space);
@@ -382,9 +464,12 @@ function FleetList({
           );
         }
         const m = agentMark(r.row.agent);
+        const next = list[i + 1];
+        const more = next?.kind === HomeRowKind.Agent || (next?.kind === HomeRowKind.Closed && !next.tree);
         return (
           <Row
             key={r.row.pane}
+            indent={r.tree ? 2 : 0}
             selected={i === sel || r.sel === previewed}
             data-home-row={i}
             onSelect={() => on.preview(r.row)}
@@ -397,7 +482,7 @@ function FleetList({
             }}
             title={`${r.row.agent.title} — ${m.label} · ${where(r.row)}`}
           >
-            <span className="shrink-0 pl-2 text-dim">{list[i + 1]?.kind === HomeRowKind.Agent ? "├─" : "└─"}</span>
+            <span className="shrink-0 pl-2 text-dim">{more ? "├─" : "└─"}</span>
             <span className={cn("shrink-0 font-mono", MARK_TONE[m.tone])}><AgentStatus agent={r.row.agent} sprite /></span>
             <span className="min-w-0 flex-1 truncate">{r.row.agent.title}</span>
             <TagWords agent={r.row.agent} />
@@ -698,6 +783,10 @@ export function HomePage({
           onNewLabel={() => {
             setTagging(null);
             on.newLabel(tagged);
+          }}
+          onMove={() => {
+            setTagging(null);
+            on.move(tagged);
           }}
           onClose={() => setTagging(null)}
         />

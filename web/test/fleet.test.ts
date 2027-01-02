@@ -94,8 +94,12 @@ const shape = (list: readonly ReturnType<typeof homeRows>[number][]) =>
     r.kind === HomeRowKind.Machine
       ? `machine:${r.label}:${r.agents}`
       : r.kind === HomeRowKind.Space
-        ? `space:${r.space.ws}`
-        : `agent:${r.sel}:${r.row.pane}`,
+        ? `${r.tree ? `tree:${r.space.tree}` : "space"}:${r.space.ws}`
+        : r.kind === HomeRowKind.Project
+          ? `project:${r.name}:${r.trees.length}`
+          : r.kind === HomeRowKind.Closed
+            ? `closed:${r.count}`
+            : `agent:${r.sel}:${r.row.pane}`,
   );
 
 describe("the fleet list", () => {

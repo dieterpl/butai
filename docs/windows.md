@@ -6,10 +6,16 @@
 and butai opens in a window of its own. It installs, for you and not for the
 whole machine:
 
-- **the desktop app**, which is the browser client in a window. Closing it leaves
-  your agents running;
+- **the desktop app**, which is the browser client in a window, with an icon on the
+  desktop and in the Start menu;
 - **`butai.exe`** in `%LOCALAPPDATA%\Programs\butai`, on your `PATH`, with the
   daemon and the terminal client. Both show the same projects.
+
+Closing the window leaves butai in the tray, next to the clock. Windows may keep
+the icon behind the `^` there; drag it out to see it all the time. Click it to open
+the window again, right-click it for the menu. **Start with Windows** in that menu,
+or under **butai** in the window's, starts it in the tray when you sign in. Quitting
+leaves your agents running too.
 
 The installer is not signed, so Windows SmartScreen says it does not recognise
 it: **More info → Run anyway**.
@@ -17,7 +23,7 @@ it: **More info → Run anyway**.
 ## Updates
 
 The app looks for a newer version when it starts and once a day, and asks before
-it does anything. **Update → Check for updates…** asks now. It downloads the new
+it does anything. In the tray it waits with the question until you open the window. **Update → Check for updates…** asks now. It downloads the new
 installer, checks it against the release's checksum, closes, and opens again.
 
 `butai.exe` updates itself as on Linux and macOS: it asks when you open the

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **1.6.0-dev.16: worktrees in the browser client and the desktop app.** A project
+  has one tab, whatever it has open. Its worktrees are listed in the AGENTS rail
+  and in BOOTH, by branch, with changed files and unpushed commits, as in the
+  terminal. `w` finds, opens or creates one and can start an agent in it, `M` moves
+  an agent to another, and `x` closes one or removes it from disk, which is refused
+  when it would lose work. Closing one keeps you in its project. Two theme roles
+  came along, `project` and `worktree`.
+- **1.6.0-dev.16: the Windows app stays in the tray, and can start with Windows.**
+  Closing the window leaves butai's icon next to the clock: click it to come back,
+  right-click it to quit. **Start with Windows**, in that menu and in the window's,
+  starts it there when you sign in, without a window. Running the installer puts the
+  desktop icon back if it is gone.
 - **1.6.0-dev.15: BOOTH's `cluster` block shows storage.** A DSK row with how full
   all your disks are together, as a bar and as terabytes out of terabytes, in the
   terminal, the browser and the desktop app. It counts every disk in every connected
@@ -53,6 +65,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **1.6.0-dev.16: a project says when it has worktrees that are not open.** The line
+  `2 worktrees not open…` is there with one checkout open too, in BOOTH and in the
+  AGENTS rail. It used to appear only once a second one was open, so worktrees made
+  outside butai were nowhere to be seen.
+- **1.6.0-dev.16: one icon.** The Windows app, its installer and the browser tab
+  show the stage from butai.dev instead of a prompt.
 - **1.6.0-dev.11: building from source needs Rust 1.89**, for the SSH library.
 - **1.6.0-dev.4: the coordinator cleans up after itself.** The built-in
   `coordinator` prompt only offered to close finished panes and delete their

@@ -98,7 +98,7 @@ pub fn valid_path(s: &str) -> Result<&str, String> {
     if s.chars().any(|c| c.is_ascii_control()) {
         return Err(format!("worktree path contains a control character: {s:?}"));
     }
-    if !s.starts_with('/') {
+    if !Path::new(s).is_absolute() {
         return Err(format!("worktree path must be absolute: {s:?}"));
     }
     Ok(s)
@@ -205,7 +205,12 @@ prunable gitdir file points to non-existent location
         ] {
             assert!(valid_path(hostile).is_err(), "{hostile:?} was accepted");
         }
-        for ok in ["/home/paul/wt", "/tmp/a b/c", "/srv/repos/proj-feature"] {
+        // Git for Windows lists worktrees with `/`, and a client joins with either.
+        #[cfg(windows)]
+        let fine = [r"C:\code\proj-wt", "G:/a b/c"];
+        #[cfg(not(windows))]
+        let fine = ["/home/paul/wt", "/tmp/a b/c", "/srv/repos/proj-feature"];
+        for ok in fine {
             assert!(valid_path(ok).is_ok(), "{ok:?} was refused");
         }
     }

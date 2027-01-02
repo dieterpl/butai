@@ -19,6 +19,7 @@
 import type {
   AgentDto,
   ApiEvent,
+  CheckoutDto,
   GitOpDto,
   NotificationDto,
   PaneId,
@@ -371,6 +372,8 @@ export interface QualifiedWorkspace extends Omit<WorkspaceDetail, "id" | "stage"
   attached_clients?: number;
   pending?: boolean;
   detail_error?: string;
+  /** Which checkout of which repository it is. Off the summary: a detail has none. */
+  checkout?: CheckoutDto | null;
 }
 
 /** A `WorkspaceSummary` with its id qualified. Its rails stay counts. */
@@ -590,6 +593,7 @@ export function mergeWorkspaces(
         name: s.name ?? w.name,
         cwd: s.cwd ?? w.cwd,
         autostart: s.autostart ?? w.autostart ?? [],
+        checkout: s.checkout ?? null,
       });
     }
     return {
@@ -603,6 +607,7 @@ export function mergeWorkspaces(
       stage: null,
       attached_clients: s.attached_clients || 0,
       autostart: s.autostart || [],
+      checkout: s.checkout ?? null,
       pending: true,
     };
   });
@@ -639,6 +644,7 @@ export function applyWorkspaceDetail(
     // on this payload; keeping the last known value beats flashing it to 0.
     return Object.assign({}, detail, {
       attached_clients: detail.attached_clients != null ? detail.attached_clients : w.attached_clients || 0,
+      checkout: detail.checkout ?? w.checkout ?? null,
     });
   });
   return found ? next : regroup(next.concat([Object.assign({}, detail)]), order);

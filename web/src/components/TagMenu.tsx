@@ -29,6 +29,7 @@ export interface TagMenuProps {
   onTag(next: Tags): void;
   onToggleLabel(label: string): void;
   onNewLabel(): void;
+  onMove(): void;
   onClose(): void;
 }
 
@@ -37,7 +38,7 @@ const ITEM = cn(
   "data-[highlighted]:bg-sel",
 );
 
-export function TagMenu({ at, chat, labels, onTag, onToggleLabel, onNewLabel, onClose }: TagMenuProps) {
+export function TagMenu({ at, chat, labels, onTag, onToggleLabel, onNewLabel, onMove, onClose }: TagMenuProps) {
   const t = tagsOf(chat);
   // Labels a chat carries that are not in the offered list (a ninth-most-used
   // one) must still be shown, or they could be added and never removed.
@@ -97,6 +98,11 @@ export function TagMenu({ at, chat, labels, onTag, onToggleLabel, onNewLabel, on
           >
             <span className="w-3 shrink-0" />
             clear tags
+          </DropdownMenu.Item>
+          <DropdownMenu.Separator className="my-1 h-px bg-border" />
+          <DropdownMenu.Item className={ITEM} onSelect={onMove}>
+            <span className="w-3 shrink-0" />
+            move to another worktree…
           </DropdownMenu.Item>
         </DropdownMenu.Content>
       </DropdownMenu.Portal>

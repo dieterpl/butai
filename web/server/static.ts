@@ -43,17 +43,21 @@ const SAFE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 // The browser probes /favicon.ico on every load whether or not the page asks
 // for one, and a 404 there was the only console error on an otherwise working
-// page — which made the console useless as a signal. Served inline: no file to
-// keep in sync, nothing to forget. A prompt caret, the smallest honest picture
-// of a terminal.
-const FAVICON =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">' +
-  '<rect width="16" height="16" rx="3" fill="#0b0e13"/>' +
-  '<path d="M3.5 4.5L6.5 8l-3 3.5" fill="none" stroke="#58a6ff" stroke-width="1.7"' +
-  ' stroke-linecap="round" stroke-linejoin="round"/>' +
-  '<path d="M8.5 11.5h4" fill="none" stroke="#58a6ff" stroke-width="1.7"' +
-  ' stroke-linecap="round"/>' +
-  "</svg>";
+// page — which made the console useless as a signal. Served inline, so it is
+// there without a built client too. It is the mark on butai.dev, in full in
+// `assets/favicon.svg`, which a test holds this to.
+export const FAVICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" color="#dde4ef" role="img" aria-label="Butai">
+  <defs><clipPath id="clip-f"><rect width="100" height="100" rx="21.00"/></clipPath></defs>
+  <rect width="100" height="100" rx="21.00" fill="#151a23"/>
+  <g clip-path="url(#clip-f)"><defs><linearGradient id="lit-f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e0af68" stop-opacity="0"/><stop offset="1" stop-color="#e0af68" stop-opacity=".55"/></linearGradient></defs>
+  <rect x="12.50" y="29.50" width="75.00" height="44.62" fill="#10151d"/>
+  <rect x="12.50" y="52.70" width="75.00" height="21.42" fill="url(#lit-f)"/>
+  <path d="M12.50,29.50 L35.00,29.50 C28.70,44.67 27.12,56.27 22.25,74.12 L12.50,74.12 Z" fill="#e0af68"/>
+  <path d="M87.50,29.50 L65.00,29.50 C71.30,44.67 72.88,56.27 77.75,74.12 L87.50,74.12 Z" fill="#e0af68"/>
+  <path d="M5.00,76.00 L5.00,28.48 Q50.00,15.52 95.00,28.48 L95.00,76.00 Z M12.50,76.00 L12.50,35.98 Q50.00,23.02 87.50,35.98 L87.50,76.00 Z" fill="currentColor" fill-rule="evenodd"/>
+  <rect x="-0.50" y="74.12" width="101.00" height="7.50" rx="2.25" fill="currentColor"/></g>
+</svg>
+`;
 
 async function file(path: string): Promise<Response | null> {
   const body = await readFile(path).catch(() => null);

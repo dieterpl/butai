@@ -56,7 +56,10 @@ import { storage, storeTheme, useTheme } from "../theme.ts";
 import { load, save, update, readPrefixSpelling, termColors } from "../logic/settings.ts";
 import { api } from "../logic/api.ts";
 import { daemonOf, type Qid, type QualifiedWorkspace } from "../logic/events.ts";
-import { type GitActionId, type MenuCx, type GroupId, groupsFor, itemsFor } from "../logic/git-menu.ts";
+import { GitAction, type GitActionId, type MenuCx, type GroupId, groupsFor, itemsFor } from "../logic/git-menu.ts";
+import { preferredAgent } from "../logic/fleet.ts";
+import { projectChips, projectKey, projectsOf, treeName } from "../logic/worktrees.ts";
+import { CloseWorktreeWindow, WorktreeWindow } from "@/components/Worktrees";
 import type { StageEvents } from "@/stage/Stage";
 import type { SettingsFacts } from "@/pages/SettingsPage";
 import { VIEWS, cycleView, pageLabel, viewShortcut } from "./navigation";
@@ -125,6 +128,10 @@ export interface ShellCallbacks {
   gitMenu: () => void;
   /** Ask which directory to open as a new workspace — `alt-n`, and BOOTH's `+`. */
   newWorkspace: () => void;
+  /** Open the WORKTREE window on the project `ws` is in. */
+  worktrees: (ws: Qid) => void;
+  /** Close a project, or a worktree of one, which can also be removed from disk. */
+  closeSpace: (ws: Qid) => void;
   closeUtility: () => void;
 }
 
@@ -166,7 +173,14 @@ export function Shell() {
   // reads state those callbacks were memoised before; a ref is how the page's
   // button reaches the current one.
   const newWorkspaceRef = useRef<() => void>(() => {});
+  const closeSpaceRef = useRef<(id: Qid) => void>(() => {});
   const [menu, setMenu] = useState(false);
+  const [treesOf, setTreesOf] = useState<Qid | null>(null);
+  const [closing, setClosing] = useState<Qid | null>(null);
+  // Which project is on screen, and the worktree each was last seen in: where
+  // its tab goes, and what takes over when the one on screen is closed.
+  const here = useRef<string | null>(null);
+  const lastTree = useRef(new Map<string, Qid>());
 
   // The two overlays a verb needs and a page must not own, as promises.
   // `actions.ts` asks and awaits; the shell is what has a DOM to ask in. One of
@@ -205,8 +219,15 @@ export function Shell() {
   // a project with nothing open shows none of them.
   const spaces = world.workspaces;
   const ws: QualifiedWorkspace | null = detailed(
-    spaces.find((w) => String(w.id) === wsId) ?? [...spaces].sort((a, b) => weight(b) - weight(a))[0] ?? null,
+    spaces.find((w) => String(w.id) === wsId)
+      ?? projectsOf(spaces).find((trees) => projectKey(trees[0]!) === here.current)?.[0]
+      ?? [...spaces].sort((a, b) => weight(b) - weight(a))[0] ?? null,
   );
+  if (ws) {
+    here.current = projectKey(ws);
+    lastTree.current.set(here.current, ws.id);
+  }
+  const chips = projectChips(spaces, ws?.id ?? null, lastTree.current, workspaceAttention);
 
   // Zen and the section heights are remembered like the rail widths, so a
   // reload comes back to the layout it left. Zen as it is toggled; the heights
@@ -297,6 +318,8 @@ export function Shell() {
       setRails: (open: boolean) => setRails(open ? "open" : "auto"),
       gitMenu: () => setMenu(true),
       newWorkspace: () => newWorkspaceRef.current(),
+      worktrees: (id: Qid) => setTreesOf(id),
+      closeSpace: (id: Qid) => closeSpaceRef.current(id),
       closeUtility: () => setPage(returnPage.current),
     }),
     [page],
@@ -354,6 +377,21 @@ export function Shell() {
     if (made != null) { on.setWsId(String(made)); setPage("work"); }
   };
   newWorkspaceRef.current = () => void newWorkspace();
+
+  // A linked worktree can be removed as well as closed, from another checkout of
+  // its repository. With none open there is nowhere for git to stand.
+  const beside = (w: QualifiedWorkspace) =>
+    w.checkout && !w.checkout.is_main
+      ? projectsOf(spaces).find((trees) => trees.includes(w))?.find((t) => t !== w)
+      : undefined;
+  closeSpaceRef.current = (id) => {
+    const w = spaces.find((s) => s.id === id);
+    if (!w) return;
+    if (beside(w)) setClosing(id);
+    else void actions.closeWorkspace(w.id, w.name);
+  };
+  const treesWs = spaces.find((w) => w.id === treesOf);
+  const closingWs = spaces.find((w) => w.id === closing);
 
   // Capture the app chords before the terminal's input sink forwards them.
   useEffect(() => {
@@ -423,11 +461,11 @@ export function Shell() {
         case VerbId.SpaceHome: case VerbId.FocusFleet: setPage("home"); setFocus("home"); (document.activeElement as HTMLElement)?.blur(); break;
         case VerbId.SpaceSettings: toggleUtility("settings"); break;
         case VerbId.Help: toggleUtility("help"); break;
-        case VerbId.Workspace: { const w = spaces[Number(pending ? key : altKeyName(e)) - 1]; if (w) on.setWsId(String(w.id)); break; }
+        case VerbId.Workspace: { const c = chips[Number(pending ? key : altKeyName(e)) - 1]; if (c) on.setWsId(String(c.target.id)); break; }
         case VerbId.WorkspaceNext: case VerbId.WorkspacePrev: {
-          const at = spaces.findIndex(w => String(w.id) === String(ws?.id));
-          const w = spaces[(at + (verb.id === VerbId.WorkspaceNext ? 1 : -1) + spaces.length) % spaces.length];
-          if (w) on.setWsId(String(w.id)); break;
+          const at = chips.findIndex(c => c.key === here.current);
+          const c = chips[(at + (verb.id === VerbId.WorkspaceNext ? 1 : -1) + chips.length) % chips.length];
+          if (c) on.setWsId(String(c.target.id)); break;
         }
         case VerbId.FocusOff:
           if (page === "home") { setFocus("home"); (document.activeElement as HTMLElement)?.blur(); break; }
@@ -440,7 +478,7 @@ export function Shell() {
           (document.activeElement as HTMLElement)?.blur(); break;
         case VerbId.FocusStage: setFocus("stage"); document.querySelector<HTMLElement>('[data-slot="stage"] textarea, [data-slot="stage"] canvas')?.focus(); break;
         case VerbId.NewWorkspace: void newWorkspace(); break;
-        case VerbId.CloseWorkspace: if (ws) void actions.closeWorkspace(ws.id, ws.name); break;
+        case VerbId.CloseWorkspace: if (ws) on.closeSpace(ws.id); break;
         case VerbId.NewShell: if (ws) void actions.newProc(ws.id); break;
         case VerbId.PickAgent: if (ws) void actions.spawnPick(ws.id, true, view.pin); break;
         case VerbId.Layout: toggleLayout(); break;
@@ -479,16 +517,20 @@ export function Shell() {
           </Button>
           <span className="text-border" aria-hidden="true">│</span>
           <nav ref={projectTabs} aria-label="Workspaces" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
-            {spaces.map((w, i) => {
-              const active = page !== "home" && String(w.id) === String(ws?.id);
+            {/* One per project. Its worktrees are the AGENTS rail's to list. */}
+            {chips.map((c, i) => {
+              const w = c.target;
+              const active = page !== "home" && c.key === here.current;
               const down = !!world.daemons.find(d => d.key === machineOf(w))?.error;
-              return <div key={String(w.id)} className={`flex shrink-0 items-center ${active ? "bg-primary text-primary-foreground" : down ? "text-faint" : workspaceAttention(w) ? "text-bad" : "text-dim"}`}>
+              const asks = c.trees.some(workspaceAttention);
+              const inTree = c.trees.length > 1 && w.checkout ? ` (${treeName(w.checkout)})` : "";
+              return <div key={c.key} className={`flex shrink-0 items-center ${active ? "bg-primary text-primary-foreground" : down ? "text-faint" : asks ? "text-bad" : "text-dim"}`}>
                 <button type="button" className="whitespace-nowrap px-1" aria-current={active ? "page" : undefined}
                   onClick={() => on.setWsId(String(w.id))}>
-                  {active ? "[ " : "  "}{down ? "·" : ""}{i + 1}:{world.daemons.length > 1 ? `${machineOf(w)}:` : ""}{w.name}{workspaceAttention(w) ? " !" : ""}
+                  {active ? "[ " : "  "}{down ? "·" : ""}{i + 1}:{world.daemons.length > 1 ? `${machineOf(w)}:` : ""}{c.name}{asks ? " !" : ""}
                 </button>
-                {active ? <><Button size="sm" variant="ghost" className="text-inherit" aria-label={`Close ${w.name}`}
-                  onClick={() => void actions.closeWorkspace(w.id, w.name)}>x</Button><span className="pr-1">]</span></> : null}
+                {active ? <><Button size="sm" variant="ghost" className="text-inherit" aria-label={`Close ${c.name}${inTree}`}
+                  onClick={() => on.closeSpace(w.id)}>x</Button><span className="pr-1">]</span></> : null}
               </div>;
             })}
           </nav>
@@ -529,7 +571,7 @@ export function Shell() {
         </main>
 
         <footer className="flex h-row shrink-0 items-center gap-1 border-t border-border bg-status-bg px-1 text-status-fg">
-          <span className="min-w-0 flex-1 truncate">{layout ? "LAYOUT · ←/→ width · ↑/↓ height · tab rail · enter done" : page === "home" ? "booth" : ws ? `${ws.name} · ${pageLabel(page)}` : pageLabel(page)}</span>
+          <span className="min-w-0 flex-1 truncate">{layout ? "LAYOUT · ←/→ width · ↑/↓ height · tab rail · enter done" : page === "home" ? "booth" : ws ? `${placeName(ws)} · ${pageLabel(page)}` : pageLabel(page)}</span>
           <Button size="sm" variant={layout ? "default" : "secondary"} onClick={toggleLayout} aria-pressed={layout}>layout</Button>
           <Button size="sm" variant="secondary" onClick={() => setAttached(false)}>detach</Button>
           <Button size="sm" variant={page === "help" ? "default" : "secondary"} onClick={() => toggleUtility("help")}>help</Button>
@@ -598,10 +640,10 @@ export function Shell() {
                   {spaces.map((w) => (
                     <CommandItem
                       key={String(w.id)}
-                      value={`project ${w.name} ${machineOf(w) ?? ""}`}
+                      value={`project ${placeName(w)} ${w.name} ${machineOf(w) ?? ""}`}
                       onSelect={() => { on.setWsId(String(w.id)); setPage("work"); setPalette(false); }}
                     >
-                      {w.name}
+                      {placeName(w)}
                       {machineOf(w) ? <span className="ml-2 text-dim">{machineOf(w)}</span> : null}
                     </CommandItem>
                   ))}
@@ -625,8 +667,9 @@ export function Shell() {
           onOpenChange={setMenu}
           onPick={(action) => {
             setMenu(false);
-            if (ws) void actions.gitAction(ws.id, action);
-            else actions.toast("no workspace");
+            if (!ws) actions.toast("no workspace");
+            else if (action === GitAction.WorktreeList || action === GitAction.WorktreeAdd) on.worktrees(ws.id);
+            else void actions.gitAction(ws.id, action);
           }}
         />
 
@@ -638,6 +681,27 @@ export function Shell() {
             q?.resolve(v);
           }}
         />
+
+        {treesWs ? (
+          <WorktreeWindow
+            read={() => actions.readTrees(treesWs.id, treesWs.checkout?.project ?? treesWs.name, preferredAgent(treesWs, view.pin))}
+            open={async (trees, choice, base, agent) => {
+              const made = await actions.openTree(trees, choice, base, agent);
+              // BOOTH lists it where it belongs; everywhere else you go there.
+              if (page !== "home") on.setWsId(String(made));
+            }}
+            onClose={() => setTreesOf(null)}
+          />
+        ) : null}
+        {closingWs ? (
+          <CloseWorktreeWindow
+            name={closingWs.checkout ? treeName(closingWs.checkout) : closingWs.name}
+            agents={count(closingWs.agents)}
+            close={() => actions.closeTree(closingWs.id, closingWs.name)}
+            remove={() => actions.removeTree(closingWs.id, beside(closingWs)!.id)}
+            onClose={() => setClosing(null)}
+          />
+        ) : null}
 
         <PatchDialog patch={page === "work" ? null : patch} onClose={() => setPatch(null)} />
 
@@ -799,6 +863,11 @@ function weight(w: QualifiedWorkspace): number {
 function count(v: unknown): number {
   if (typeof v === "number") return v;
   return Array.isArray(v) ? v.length : 0;
+}
+
+/** `project · branch` for a worktree, and the plain name for anything else. */
+function placeName(w: QualifiedWorkspace): string {
+  return w.checkout && !w.checkout.is_main ? `${w.checkout.project} · ${treeName(w.checkout)}` : w.name;
 }
 
 /** Which machine a workspace is on, for the badge beside its name. */

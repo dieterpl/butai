@@ -62,6 +62,7 @@ export function unavailableDetail(ws: Json, err: unknown): Json {
     changes: null,
     stage: null,
     attached_clients: ws.attached_clients ?? 0,
+    checkout: ws.checkout ?? null,
     detail_error: describe(err),
   };
 }
@@ -126,6 +127,8 @@ export async function daemonSnapshot(daemon: DaemonRef): Promise<DaemonSnapshot>
       try {
         const det = await butaiJson<Json>(daemon, "GET", `/v1/workspaces/${ws.id}`);
         if (det.attached_clients === undefined) det.attached_clients = ws.attached_clients ?? 0;
+        // Only the summary says which project a worktree belongs to.
+        det.checkout = ws.checkout ?? null;
         return qualifyWorkspace(key, det);
       } catch (e) {
         return qualifyWorkspace(key, unavailableDetail(ws, e));

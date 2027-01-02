@@ -1085,11 +1085,12 @@ simply not emitted and the rows around it keep the positions they had.
 
 When two or more checkouts of one repository are open on a machine, BOOTH lists
 them under one project row, each worktree by its branch, with its agents below.
-With one checkout open the list looks as it did. Projects and worktrees have
+With one checkout open there is no such row. Projects and worktrees have
 their own colours (the `project` and `worktree` theme roles). A worktree row
 shows `±n` for changed files and `↑n` for commits not pushed, or not in the main
 checkout when the branch tracks nothing. Worktrees on disk that are not open are
-counted on one last row.
+counted on one last row, also when only one checkout is open: `enter` or a click on
+it lists them. The browser client and the desktop app show all of this too.
 
 - **`w`** opens the WORKTREE window for the project under the cursor. Type to
   find a worktree or name a new branch; matches come first and "create" last.

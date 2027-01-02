@@ -1,11 +1,10 @@
 // The desktop app: the browser client in a window of its own.
 //
 // Everything that matters keeps running without it. The daemon belongs to
-// `butai.exe`, which is installed on its own beside this app, so closing the
-// window leaves the agents working and `butai` in a terminal finds the same
-// projects.
+// `butai.exe`, which is installed on its own beside this app, so quitting it
+// leaves the agents working and `butai` in a terminal finds the same projects.
 
-import { app, BrowserWindow, clipboard, dialog, Menu, nativeTheme, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, Menu, nativeTheme, shell, Tray } from "electron";
 import { spawn } from "node:child_process";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -18,21 +17,33 @@ import { COOKIE, serve } from "./serve.ts";
 
 const PORT = 47_811;
 const WINDOWS = process.platform === "win32";
+const DAY = 24 * 60 * 60 * 1000;
+/** How Windows starts it: in the tray, with no window until somebody asks. */
+const IN_TRAY = "--in-tray";
 
 const resources = app.isPackaged ? process.resourcesPath : join(dirname(fileURLToPath(import.meta.url)), "..");
 let butai = new Butai(process.env.BUTAI_BIN ?? (WINDOWS ? join(resources, "bin", "butai.exe") : "butai"));
 /** The one this app came with, whose version is therefore the app's. */
 const bundled = butai;
 let window: BrowserWindow | undefined;
+let tray: Tray | undefined;
+let quitting = false;
+/** Opens the window, or a new one. Set once there is something to show in it. */
+let open = async (): Promise<void> => {};
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
-    if (window?.isMinimized()) window.restore();
-    window?.focus();
+  // The installer's shortcuts carry this too, and a window that does not match
+  // its shortcut gets a second button on the taskbar.
+  app.setAppUserModelId("io.github.dieterpl.butai");
+  app.on("second-instance", (_event, argv) => {
+    if (!argv.includes(IN_TRAY)) void open();
   });
-  app.on("window-all-closed", () => app.quit());
+  app.on("before-quit", () => (quitting = true));
+  app.on("window-all-closed", () => {
+    if (!tray) app.quit();
+  });
   app
     .whenReady()
     .then(start)
@@ -55,30 +66,51 @@ async function start(): Promise<void> {
   const { handle } = await import("../../web/server/handle.ts");
   const served = await serve(handle, PORT);
 
-  window = new BrowserWindow({
-    width: 1360,
-    height: 860,
-    minWidth: 720,
-    minHeight: 480,
-    title: "butai",
-    backgroundColor: "#0b0e13",
-  });
-  await window.webContents.session.cookies.set({
-    url: served.url,
-    name: COOKIE,
-    value: served.secret,
-    httpOnly: true,
-    sameSite: "strict",
-  });
-  keepInside(window, served.url);
-  Menu.setApplicationMenu(menu());
-  await window.loadURL(served.url);
+  open = async () => {
+    if (!window) {
+      window = new BrowserWindow({
+        width: 1360,
+        height: 860,
+        minWidth: 720,
+        minHeight: 480,
+        title: "butai",
+        backgroundColor: "#0b0e13",
+      });
+      const w = window;
+      w.on("close", (event) => {
+        if (quitting || !tray) return;
+        event.preventDefault();
+        w.hide();
+        sayItIsInTheTray();
+      });
+      w.on("closed", () => (window = undefined));
+      keepInside(w, served.url);
+      await w.webContents.session.cookies.set({
+        url: served.url,
+        name: COOKIE,
+        value: served.secret,
+        httpOnly: true,
+        sameSite: "strict",
+      });
+      await w.loadURL(served.url);
+    }
+    if (window?.isMinimized()) window.restore();
+    window?.show();
+    window?.focus();
+    if (WINDOWS && app.isPackaged) await ask();
+  };
 
-  if (WINDOWS && app.isPackaged) {
-    await offerRemoteAccess();
-    void lookForUpdate(false);
-    setInterval(() => void lookForUpdate(false), 24 * 60 * 60 * 1000);
+  if (WINDOWS) {
+    tray = new Tray(join(resources, app.isPackaged ? "" : "assets", "icon.ico"));
+    tray.setToolTip("butai");
+    tray.on("click", () => void open());
+    setInterval(() => {
+      updateDue = true;
+      if (window?.isVisible()) void ask();
+    }, DAY);
   }
+  setMenus();
+  if (!(tray && process.argv.includes(IN_TRAY))) await open();
 }
 
 /** Links go to the real browser. Nothing but butai is ever shown in here. */
@@ -100,6 +132,57 @@ function keepInside(w: BrowserWindow, home: string): void {
   });
 }
 
+/** The window's menu and the tray's. Again whenever a tick in them changes. */
+function setMenus(): void {
+  Menu.setApplicationMenu(menu());
+  tray?.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: "Open butai", click: () => void open() },
+      { type: "separator" },
+      startsWithWindows(),
+      { label: "Connect another computer…", click: () => void open().then(connectAnother) },
+      {
+        label: "Check for updates…",
+        click: () => {
+          updateDue = false; // or opening the window would ask as well
+          void open().then(() => lookForUpdate(true));
+        },
+      },
+      { type: "separator" },
+      quit,
+    ]),
+  );
+}
+
+const quit = { label: "Quit (agents keep running)", click: () => app.quit() };
+
+/** Kept by Windows, which lists it in Settings → Apps → Startup too. */
+function startsWithWindows(): Electron.MenuItemConstructorOptions {
+  const how = { path: process.execPath, args: [IN_TRAY] };
+  return {
+    label: "Start with Windows",
+    type: "checkbox",
+    checked: app.getLoginItemSettings(how).executableWillLaunchAtLogin,
+    click: ({ checked }) => {
+      // `name` is what the uninstaller removes: see `assets/installer.nsh`.
+      app.setLoginItemSettings({ ...how, name: "butai", openAtLogin: checked, enabled: checked });
+      setMenus();
+    },
+  };
+}
+
+/** Once, the first time closing the window does not end it. */
+function sayItIsInTheTray(): void {
+  const told = join(app.getPath("userData"), "tray-told");
+  if (existsSync(told)) return;
+  writeFileSync(told, "");
+  tray?.displayBalloon({
+    title: "butai is still here",
+    content: "Click its icon next to the clock to open it again. Right-click the icon to quit.",
+    iconType: "info",
+  });
+}
+
 // No shortcuts on any of these. Ctrl+R and Ctrl+W belong to the terminal in the
 // window, and a menu that took them would reload or close it instead.
 function menu(): Menu {
@@ -112,6 +195,7 @@ function menu(): Menu {
   return Menu.buildFromTemplate([
     ...(WINDOWS
       ? [
+          { label: "butai", submenu: [startsWithWindows(), { type: "separator" as const }, quit] },
           {
             label: "Connect",
             submenu: [
@@ -166,6 +250,27 @@ async function installCommandLine(): Promise<void> {
   }
   const { path } = await butai.json<{ path: string }>(["service", "place"]);
   butai = new Butai(path);
+}
+
+let updateDue = true;
+let asking = false;
+
+/**
+ * What the app wants to know. Only ever asked over the window: started with
+ * Windows there is nobody to ask yet, and it waits until somebody opens it.
+ */
+async function ask(): Promise<void> {
+  if (asking) return;
+  asking = true;
+  try {
+    await offerRemoteAccess();
+    if (updateDue) {
+      updateDue = false;
+      await lookForUpdate(false);
+    }
+  } finally {
+    asking = false;
+  }
 }
 
 // ── Windows: a newer version of all of it ───────────────────────────────────

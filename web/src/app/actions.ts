@@ -41,10 +41,11 @@
 // it is the only thing on a page's actions interface that is not a call.
 
 import { toast } from "sonner";
-import { api } from "../logic/api.ts";
-import { daemonOf, qid, type Qid } from "../logic/events.ts";
+import { api, runGitOp } from "../logic/api.ts";
+import { daemonOf, localId, qid, type Qid } from "../logic/events.ts";
 import { GitAction, type GitActionId } from "../logic/git-menu.ts";
 import { MAX_LABELS, MAX_LABEL_LEN, cleanLabel, toggleLabel, type Tagged } from "../logic/tags.ts";
+import { siblingPath, treeName, type Choice, type Trees } from "../logic/worktrees.ts";
 import type { ResetMode, ResolveSide, SequenceAction, WorktreeDto } from "../protocol/generated/protocol.ts";
 
 // `api.ts` takes a qualified id as a `string`; `Qid` is `string | number`
@@ -334,6 +335,13 @@ export class Actions {
     const ok = await this.o.confirm(`Close ${name}?`, "Everything running in it goes with it.");
     if (!ok) return null;
     return this.run(`close ${name}`, `close:${ws}`, () => api.killWorkspace(q(ws)));
+  };
+
+  /** As [`closeWorkspace`], for a window that has asked already. Throws why not. */
+  closeTree = async (ws: Qid, name: string): Promise<void> => {
+    await api.killWorkspace(q(ws));
+    toast.success(`close ${name}: done`);
+    this.o.refresh();
   };
 
   restart = (ws: Qid, pane: Qid, name: string) =>
@@ -676,13 +684,105 @@ export class Actions {
     return made;
   };
 
-  addWorktree = async (ws: Qid): Promise<Reply> => {
-    const r = await this.o.ask("New worktree", [{ label: "path" }, { label: "branch (blank is HEAD)" }], "Create");
-    const path = r?.[0]?.trim();
-    if (!path) return null;
-    const branch = r?.[1]?.trim() || null;
-    return this.run(`worktree ${base(path)}`, `wt:add:${path}`, (): Promise<Reply> =>
-      api.worktreeAdd(q(ws), path, branch, false));
+  /** What the WORKTREE window lists for the repository `ws` is in, or a throw saying why there is nothing to. */
+  readTrees = async (ws: Qid, project: string, preferred: string | null): Promise<Trees> => {
+    const daemon = Actions.daemon(ws);
+    const [all, branches, agents] = await Promise.all([
+      api.worktrees(q(ws)).catch((): WorktreeDto[] => []),
+      api.branches(q(ws)).catch(() => null),
+      api.agentTypes(daemon),
+    ]);
+    // A bare repository lists itself first, with no HEAD: nothing to open there.
+    const trees = all.filter((t) => t.head);
+    if (!trees.length) throw new Error(`${project} is not a Git repository, so it has no worktrees: run git init first`);
+    if (/^0+$/.test(trees[0]!.head)) throw new Error(`${project} has no commits yet: a worktree needs one to start from`);
+    const first = preferred && agents.includes(preferred) ? preferred : (agents[0] ?? null);
+    return { daemon, project, trees, branches: branches?.branches ?? [], agents, preferred: first };
+  };
+
+  /**
+   * Go to a worktree: make its folder if there is none, open it if it is not
+   * open, start `agent` in it, and answer which workspace it is. Throws what
+   * the WORKTREE window should say.
+   */
+  openTree = async (t: Trees, choice: Choice, base: Qid, agent: string | null): Promise<Qid> => {
+    const create = choice.kind === "create";
+    const name = create ? choice.branch : treeName(choice.tree);
+    const path = create ? siblingPath(t.trees, choice.branch) : choice.tree.path;
+    if (create) {
+      const op = await runGitOp(() => api.worktreeAdd(q(base), path, choice.branch, !choice.existing), q(base));
+      if (op.ok === false) throw new Error(op.summary || "git refused");
+    }
+    const there = create ? null : choice.tree.workspace;
+    const id = there ?? (await api.newWorkspace(t.daemon, null, path)).id;
+    // Until its first scan lands it does not know what it is a worktree of, and
+    // would be drawn beside its project for a moment instead of in it.
+    for (let i = 0; i < 50; i++) {
+      const list = await api.workspaces(t.daemon);
+      if (list.some((w) => w.id === id && w.checkout)) break;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    const ws = qid(t.daemon, id);
+    if (agent) await api.spawnAgent(q(ws), agent);
+    if (there == null) toast.success(`${create ? "created" : "opened"} ${name}`);
+    this.o.refresh();
+    return ws;
+  };
+
+  /**
+   * Close a worktree and delete its folder, then its branch if git agrees it is
+   * merged. Never forced: what git will not delete stays. Throws why not.
+   *
+   * `from` is another open checkout of the repository, where git has to stand.
+   */
+  removeTree = async (ws: Qid, from: Qid): Promise<void> => {
+    const daemon = Actions.daemon(ws);
+    const id = localId(ws);
+    const no = (why: string) => new Error(`not removed: ${why}`);
+    // Asked again now: what is on screen can be a scan old, and closing it first
+    // and finding out after would have ended its agents for nothing.
+    const [detail, trees, list] = await Promise.all([
+      api.workspace(q(ws)),
+      api.worktrees(q(from)),
+      api.workspaces(daemon),
+    ]);
+    const ch = detail.changes;
+    const files = ch ? ch.staged.length + ch.unstaged.length + ch.conflicted.length : 0;
+    if (files) throw no(`${files} uncommitted file${files === 1 ? "" : "s"}`);
+    const tree = trees.find((t) => t.workspace === id);
+    const here = list.find((w) => w.id === id)?.checkout;
+    if (!tree || !here) throw no("still reading it, try again");
+    if (tree.locked) throw no("it is locked (git worktree unlock)");
+    if (!here.branch && here.ahead) throw no("it has commits that are on no branch");
+    // An agent started here and moved away still runs in this folder.
+    for (const w of list) {
+      if (w.id === id || w.checkout?.key !== here.key) continue;
+      const { agents } = await api.workspace(q(qid(daemon, w.id)));
+      const left = agents.find((a) => a.exited == null && a.moved_from && [here.branch, base(tree.path)].includes(a.moved_from));
+      if (left) throw no(`${left.title} was started here and still runs in it`);
+    }
+    await api.killWorkspace(q(ws));
+    const op = await runGitOp(() => api.worktreeRemove(q(from), tree.path), q(from));
+    if (op.ok === false) throw no(op.summary || "git refused");
+    const branch = here.branch;
+    const gone = branch ? await api.branchDelete(q(from), branch).then(() => true, () => false) : true;
+    toast.success(
+      !branch ? "removed the worktree"
+      : gone ? `removed ${branch}, folder and branch`
+      : `removed the folder; branch ${branch} has unmerged commits and stays`,
+    );
+    this.o.refresh();
+  };
+
+  /** List an agent, and its helpers, under another open worktree of its project. */
+  moveAgent = async (ws: Qid, pane: Qid, title: string, others: readonly { ws: Qid; name: string }[]): Promise<Reply> => {
+    if (!others.length) {
+      toast.message("no other worktree of this project is open");
+      return null;
+    }
+    const to = await this.choose(`Move ${title} to`, "worktree", async () => others.map((o) => o.name), "Move");
+    const id = localId(others.find((o) => o.name === to)?.ws);
+    return id == null ? null : this.run(`move ${title}`, `move:${pane}`, () => api.moveAgent(q(ws), q(pane), id));
   };
 
   removeWorktree = async (ws: Qid, path: string): Promise<Reply> => {
@@ -702,19 +802,6 @@ export class Actions {
 
   pruneWorktrees = (ws: Qid) =>
     this.run("prune worktrees", "wt:prune", (): Promise<Reply> => api.worktreePrune(q(ws)));
-
-  /** The `g` menu's "open worktree…" — pick a path, then open it. */
-  openWorktreePick = async (ws: Qid): Promise<Qid | null> => {
-    let all: readonly WorktreeDto[] = [];
-    const path = await this.choose(
-      "Open a worktree",
-      "worktree",
-      () => api.worktrees(q(ws)).then((l) => { all = l; return l.map((w) => w.path); }),
-      "Open",
-    );
-    const wt = all.find((w) => w.path === path);
-    return wt ? this.openWorktree(ws, wt) : null;
-  };
 
   // ---- the operation in flight ----------------------------------------------
 
@@ -808,8 +895,9 @@ export class Actions {
       case GitAction.Amend: return this.amend(ws);
       case GitAction.ResetSoft: return this.reset(ws, "HEAD~1", "soft");
       case GitAction.ResetHard: return this.reset(ws, "HEAD", "hard");
-      case GitAction.WorktreeList: return this.openWorktreePick(ws);
-      case GitAction.WorktreeAdd: return this.addWorktree(ws);
+      // The WORKTREE window, which the shell draws.
+      case GitAction.WorktreeList:
+      case GitAction.WorktreeAdd: return Promise.resolve(null);
       case GitAction.WorktreeRemove: return this.removeWorktreePick(ws);
       case GitAction.WorktreePrune: return this.pruneWorktrees(ws);
       case GitAction.TagCreate: return this.newTag(ws);

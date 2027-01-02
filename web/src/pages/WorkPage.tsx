@@ -26,6 +26,7 @@ import { daemonOf } from "@/logic/events.ts";
 import type { Qid, QualifiedAgent, QualifiedProcess, QualifiedWorkspace } from "@/logic/events.ts";
 import type { TermTheme } from "@/logic/palette.ts";
 import { ChangesRow, GLOBAL, VerbId, agentsVerbs, changesFooter, procsVerbs } from "@/logic/verbs.ts";
+import { notOpen, projectKey, projectsOf, treeName, treeNote } from "@/logic/worktrees.ts";
 import type {
   ChangesDto,
   ConflictFile,
@@ -94,6 +95,12 @@ export interface WorkCallbacks {
   selectPane(pane: Qid): void;
   /// The left rail as a drawer, under the `md` breakpoint.
   rails(open: boolean): void;
+  /// Go to another worktree of this project.
+  goTree(ws: Qid): void;
+  /// Open the WORKTREE window: find one, open one that is not, or make one.
+  worktrees(): void;
+  /// Close a worktree, or remove it from disk. Asks which.
+  closeTree(ws: Qid): void;
 }
 
 /// The shell's view state for this page: a cursor, a draft selection, and two
@@ -205,6 +212,10 @@ function Sec({ title, action, focused, grow, list, children, footer }: SecProps)
 
 export interface AgentsRailProps {
   agents: readonly QualifiedAgent[];
+  /// The project's open worktrees, when it has more than one.
+  trees?: readonly RailTree[];
+  /// How many more of them are on disk.
+  closed?: number;
   selPane: Qid | null;
   /// What the rail says instead of rows — "(none)", or why the list is empty.
   note?: string | null | undefined;
@@ -215,12 +226,43 @@ export interface AgentsRailProps {
   on: WorkCallbacks;
 }
 
-/// The agents in this workspace, and everything you can do to one.
+/// A worktree of the project on screen, as the rail lists it.
+export interface RailTree {
+  ws: Qid;
+  name: string;
+  /// Files changed and commits not pushed there, or "".
+  note: string;
+  agents: number;
+  asks: boolean;
+  unread: boolean;
+  here: boolean;
+}
+
+/// The project `ws` is a worktree of, as the rail lists it. No list while it is
+/// the only one open.
+export function railTrees(all: readonly QualifiedWorkspace[], ws: QualifiedWorkspace | null): RailTree[] {
+  const trees = ws ? projectsOf(all).find((t) => projectKey(t[0]!) === projectKey(ws)) : undefined;
+  if (!trees || trees.length < 2) return [];
+  return trees.map((w) => ({
+    ws: w.id,
+    name: w.checkout ? treeName(w.checkout) : w.name,
+    note: treeNote(w),
+    agents: w.agents.length,
+    asks: w.agents.some((a) => a.question || a.state === "waiting"),
+    unread: w.agents.some((a) => a.unread),
+    here: w.id === ws!.id,
+  }));
+}
+
+/// The agents in this workspace, and everything you can do to one. With more
+/// worktrees of the project open they are listed too, as BOOTH lists them: the
+/// one on screen is open with its agents under it, and pressing another goes
+/// there.
 ///
 /// `pin` is why the header has two buttons or one: unpinned there is a single
 /// verb, and a `...` beside `+ agent` would be a second button for the same
 /// thing under a second name.
-export function AgentsRail({ agents, selPane, note, pin, focused, actions, on }: AgentsRailProps) {
+export function AgentsRail({ agents, trees = [], closed = 0, selPane, note, pin, focused, actions, on }: AgentsRailProps) {
   const action = (
     <>
       <Button
@@ -238,14 +280,49 @@ export function AgentsRail({ agents, selPane, note, pin, focused, actions, on }:
       ) : null}
     </>
   );
+  const at = trees.findIndex((t) => t.here);
+  const treeRow = (t: RailTree) => (
+    <Row
+      key={t.ws}
+      data-tree={t.name}
+      aria-current={t.here ? "true" : undefined}
+      onSelect={() => (t.here ? on.worktrees() : on.goTree(t.ws))}
+      title={t.here ? `${t.name}: open or make another worktree (w)` : `Go to ${t.name}`}
+    >
+      <span className="shrink-0 font-mono text-dim">{t.here ? "v" : ">"}</span>
+      <span className="min-w-0 flex-1 truncate text-worktree">{t.name}</span>
+      {/* Its agents are right below when it is open, and speak for themselves. */}
+      {!t.here && t.asks ? <span className="shrink-0 text-bad" title="asks you">▲</span> : null}
+      {!t.here && !t.asks && t.unread ? <span className="shrink-0 text-info" title="finished">●</span> : null}
+      {t.note ? <span className="shrink-0 text-warn">{t.note}</span> : null}
+      {!t.here && t.agents ? <span className="shrink-0 text-dim">{t.agents}</span> : null}
+      {t.here ? (
+        <Button
+          size="sm"
+          variant="ghost"
+          className="shrink-0 text-bad"
+          title="Close this worktree"
+          aria-label={`Close ${t.name}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            on.closeTree(t.ws);
+          }}
+        >
+          x
+        </Button>
+      ) : null}
+    </Row>
+  );
   return (
     <Sec title="agents" action={action} focused={focused} grow list footer={<HintBar keys={workHints("agents", { pin }, actions.press)} />}>
-      {!agents.length ? <Empty>{note ?? "(none)"}</Empty> : null}
+      {trees.slice(0, at + 1).map(treeRow)}
+      {!agents.length && !trees.length ? <Empty>{note ?? "(none)"}</Empty> : null}
       {agents.map((a) => {
         const m = agentMark(a);
         return (
           <Row
             key={a.pane}
+            indent={trees.length ? 1 : 0}
             selected={a.pane === selPane}
             onSelect={() => on.selectPane(a.pane)}
             title={`${a.title} — ${m.label}`}
@@ -255,6 +332,12 @@ export function AgentsRail({ agents, selPane, note, pin, focused, actions, on }:
           </Row>
         );
       })}
+      {trees.slice(at + 1).map(treeRow)}
+      {closed ? (
+        <Row data-trees="closed" onSelect={() => on.worktrees()} title="Open one, or make a new one (w)">
+          <span className="min-w-0 truncate text-dim">{notOpen(closed, trees.length > 0)}</span>
+        </Row>
+      ) : null}
     </Sec>
   );
 }
@@ -619,6 +702,8 @@ export function WorkPage({ world, ws, actions, focus, on, view, theme, fontPx, s
         >
           <AgentsRail
             agents={ws ? ws.agents : []}
+            trees={railTrees(world.workspaces, ws)}
+            closed={ws?.checkout?.closed.length ?? 0}
             selPane={view.pane}
             note={note}
             pin={view.pin}

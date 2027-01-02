@@ -26,13 +26,13 @@ import { api } from "../logic/api.ts";
 import {
   DaemonEvents,
   applyWorkspaceDetail,
+  mergeWorkspaces,
   qualifyGitOp,
   qualifyNotification,
   qualifyWorkspace,
   type QualifiedGitOp,
   type QualifiedNotification,
   type QualifiedWorkspace,
-  type Qid,
 } from "../logic/events.ts";
 import type { ApiEvent, SysDto } from "../protocol/generated/protocol.ts";
 
@@ -135,6 +135,7 @@ export function useWorld(): [World, () => void] {
 
     const onEvent = (ev: ApiEvent, daemon: string | null) => {
       const w = live.current;
+      const order = w.daemons.map((d) => d.key);
       switch (ev.event) {
         case "system":
           // The primary's telemetry is the top-level `system`; every daemon's is
@@ -146,19 +147,15 @@ export function useWorld(): [World, () => void] {
             daemons: w.daemons.map((d) => (d.key === daemon ? { ...d, system: ev.data } : d)),
           };
           break;
-        case "workspaces": {
-          const mine = ev.data.map((s) => qualifyWorkspace(daemon, s));
-          const others = w.workspaces.filter((x) => daemonOfWorkspace(x) !== daemon);
-          // A summary carries counts where a detail carries lists, so a summary
-          // may only *add* a workspace or update its counts — never replace a
-          // detail already held. `applyWorkspaceDetail` owns that merge.
-          live.current = { ...w, workspaces: mergeSummaries(others, mine, w.workspaces, daemon) };
+        case "workspaces":
+          // A summary carries counts where a detail carries lists, so it may only
+          // add a workspace or update what it is called, never replace its rails.
+          live.current = { ...w, workspaces: mergeWorkspaces(w.workspaces, ev.data, daemon, order) };
           break;
-        }
         case "workspace_detail":
           live.current = {
             ...w,
-            workspaces: applyWorkspaceDetail(w.workspaces, qualifyWorkspace(daemon, ev.data)),
+            workspaces: applyWorkspaceDetail(w.workspaces, qualifyWorkspace(daemon, ev.data), order),
           };
           break;
         case "notification":
@@ -229,55 +226,4 @@ export function useWorld(): [World, () => void] {
 
 function daemonOfWorkspace(w: QualifiedWorkspace): string | null {
   return (w as { daemon?: string | null }).daemon ?? null;
-}
-
-/**
- * Fold a daemon's summary list into the workspaces already held.
- *
- * A summary and a detail disagree about their own shape — `agents` is a count in
- * one and a list in the other — so a summary must never overwrite a detail. It
- * adds workspaces that are new and leaves the rest alone; the detail arrives on
- * its own record.
- */
-function mergeSummaries(
-  others: QualifiedWorkspace[],
-  incoming: ReturnType<typeof qualifyWorkspace>[],
-  all: QualifiedWorkspace[],
-  daemon: string | null,
-): QualifiedWorkspace[] {
-  const held = new Map(all.filter((w) => daemonOfWorkspace(w) === daemon).map((w) => [String(w.id), w]));
-  const kept: QualifiedWorkspace[] = [];
-  for (const s of incoming) {
-    const id = String((s as { id: Qid }).id);
-    const have = held.get(id);
-    kept.push(have ?? placeholderFor(s));
-  }
-  return [...others, ...kept];
-}
-
-/**
- * A detail-shaped stand-in for a workspace we have only a summary of.
- *
- * **The summary cannot be used as-is**, and this is the bug the bridge's
- * `unavailable_detail` was written for years ago: in a `WorkspaceSummary`
- * `agents` and `processes` are *counts* and `changes` is a count, while in a
- * `WorkspaceDetail` they are lists and an object. Pushing the summary through
- * meant every consumer that `.find`s or `.map`s over a rail threw — which is
- * exactly what happened here, as `ws.agents.find is not a function` on the first
- * live run, taking the whole page down rather than showing one workspace short.
- *
- * Two different types under one key is never serveable. Keep the summary's
- * identity, synthesise the detail's shape, and let the real detail replace it
- * when its own record arrives.
- */
-function placeholderFor(s: ReturnType<typeof qualifyWorkspace>): QualifiedWorkspace {
-  const sum = s as unknown as { id: Qid; name: string; cwd?: string; daemon?: string | null };
-  return {
-    ...sum,
-    cwd: sum.cwd ?? "",
-    agents: [],
-    processes: [],
-    changes: null,
-    stage: null,
-  } as unknown as QualifiedWorkspace;
 }

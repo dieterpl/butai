@@ -32,6 +32,7 @@ import type {
   SysDto,
   TreeDto,
   WorkspaceDetail,
+  WorkspaceSummary,
   WorktreeDto,
 } from "../protocol/generated/protocol.ts";
 // The bridge's own two routes have no generated binding — they are the
@@ -265,6 +266,10 @@ export const api = {
   // message to show.
   tagAgent: (id: string, pane: string, role: string | null, labels: readonly string[]): Promise<OkReply> =>
     req<OkReply>("PUT", `/workspaces/${ws(id)}/panes/${ws(pane, "pane id")}/tags`, { role, labels }),
+  /// List an agent, and its helpers, under another worktree of its project. Not
+  /// restarted: `to` is a workspace on the same machine, and goes bare.
+  moveAgent: (id: string, pane: string, to: number): Promise<OkReply> =>
+    req<OkReply>("POST", `/workspaces/${ws(id)}/agents/${ws(pane, "pane id")}/move`, { to }),
   // Type into a pane without attaching to it.
   //
   // **New here.** The route has existed on the daemon throughout and no browser
@@ -359,6 +364,8 @@ export const api = {
   // already open on each** — so a row can offer "go there" rather than "open it
   // again", and so the checkout you are standing in is marked instead of being
   // offered a remove that only ever errors.
+  workspaces: (daemon: string): Promise<WorkspaceSummary[]> =>
+    req<WorkspaceSummary[]>("GET", `/workspaces?daemon=${encodeURIComponent(daemon)}`),
   worktrees: (id: string): Promise<WorktreeDto[]> =>
     req<WorktreeDto[]>("GET", `/workspaces/${ws(id)}/git/worktrees`),
   stash: (id: string, opts: StashOptions = {}): Promise<GitOpDto> =>

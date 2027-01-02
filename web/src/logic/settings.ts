@@ -120,7 +120,7 @@ export const PREFIXES = Object.freeze(["C-b", "C-a", "C-x"] as const);
 export const ROLES = Object.freeze([
   "ground", "surface", "sunken", "selection", "ink", "muted", "faint",
   "rule", "rule_focus", "on_accent", "accent", "info", "ok", "attention",
-  "danger", "status_bg", "status_fg",
+  "danger", "status_bg", "status_fg", "project", "worktree",
 ] as const);
 
 /// One of the roles above. Derived from the table rather than written twice, so
@@ -157,6 +157,8 @@ export const VARS: Readonly<Record<Role, string>> = Object.freeze({
   info: "--run",
   status_bg: "--status-bg",
   status_fg: "--status-fg",
+  project: "--project",
+  worktree: "--worktree",
 });
 
 /// One palette, named and labelled.
@@ -213,6 +215,7 @@ export const THEMES: readonly Theme[] = Object.freeze([
     rule_focus: "#1f6feb44", on_accent: "#04070d", accent: "#58a6ff", info: "#58a6ff",
     ok: "#3fb950", attention: "#d29922", danger: "#f85149",
     status_bg: "#161b22", status_fg: "#8b949e",
+    project: "#4fd6be", worktree: "#bb9af7",
   }, { term_bg: "#0e1116", term_fg: "#d7dde5" }),
   theme("web-light", "web light", "light", {
     ground: "#ffffff", surface: "#f6f8fa", sunken: "#eaeef2", selection: "#0969da1a",
@@ -220,6 +223,7 @@ export const THEMES: readonly Theme[] = Object.freeze([
     rule_focus: "#0969da44", on_accent: "#ffffff", accent: "#0969da", info: "#0969da",
     ok: "#1a7f37", attention: "#9a6700", danger: "#cf222e",
     status_bg: "#f6f8fa", status_fg: "#656d76",
+    project: "#00806b", worktree: "#7c3aed",
   }, { term_bg: "#ffffff", term_fg: "#1f2328" }),
   theme("blueprint-dark", "blueprint dark", "dark", {
     ground: "#151a23", surface: "#1b2230", sunken: "#10151d", selection: "#1f2535",
@@ -227,6 +231,7 @@ export const THEMES: readonly Theme[] = Object.freeze([
     rule_focus: "#7aa2f7", on_accent: "#151a23", accent: "#7aa2f7", info: "#7dcfff",
     ok: "#9ece6a", attention: "#e0af68", danger: "#f7768e",
     status_bg: "#1b2230", status_fg: "#8d9aae",
+    project: "#4fd6be", worktree: "#bb9af7",
   }),
   theme("blueprint-light", "blueprint light", "light", {
     ground: "#e9edf3", surface: "#f7f9fc", sunken: "#dfe5ee", selection: "#dbe2ee",
@@ -234,6 +239,7 @@ export const THEMES: readonly Theme[] = Object.freeze([
     rule_focus: "#2f56b8", on_accent: "#f7f9fc", accent: "#2f56b8", info: "#0e7490",
     ok: "#4a7c2a", attention: "#9c6407", danger: "#b3261e",
     status_bg: "#dfe5ee", status_fg: "#5c6980",
+    project: "#00806b", worktree: "#7c3aed",
   }),
   theme("tokyonight", "tokyonight", "dark", {
     ground: "#1a1b26", surface: "#1f2335", sunken: "#16161e", selection: "#292e42",
@@ -241,6 +247,7 @@ export const THEMES: readonly Theme[] = Object.freeze([
     rule_focus: "#7aa2f7", on_accent: "#1a1b26", accent: "#7aa2f7", info: "#7dcfff",
     ok: "#9ece6a", attention: "#e0af68", danger: "#f7768e",
     status_bg: "#1f2335", status_fg: "#c0caf5",
+    project: "#4fd6be", worktree: "#bb9af7",
   }),
   theme("gruvbox-dark", "gruvbox dark", "dark", {
     ground: "#282828", surface: "#32302f", sunken: "#1d2021", selection: "#504945",
@@ -248,6 +255,7 @@ export const THEMES: readonly Theme[] = Object.freeze([
     rule_focus: "#83a598", on_accent: "#282828", accent: "#83a598", info: "#8ec07c",
     ok: "#b8bb26", attention: "#fabd2f", danger: "#fb4934",
     status_bg: "#3c3836", status_fg: "#ebdbb2",
+    project: "#5fb3a1", worktree: "#d3869b",
   }),
   theme("catppuccin-mocha", "catppuccin mocha", "dark", {
     ground: "#1e1e2e", surface: "#313244", sunken: "#181825", selection: "#45475a",
@@ -255,6 +263,7 @@ export const THEMES: readonly Theme[] = Object.freeze([
     rule_focus: "#89b4fa", on_accent: "#1e1e2e", accent: "#89b4fa", info: "#89dceb",
     ok: "#a6e3a1", attention: "#f9e2af", danger: "#f38ba8",
     status_bg: "#181825", status_fg: "#a6adc8",
+    project: "#94e2d5", worktree: "#cba6f7",
   }),
   theme("solarized-light", "solarized light", "light", {
     ground: "#fdf6e3", surface: "#fdf6e3", sunken: "#eee8d5", selection: "#eee8d5",
@@ -262,6 +271,7 @@ export const THEMES: readonly Theme[] = Object.freeze([
     rule_focus: "#268bd2", on_accent: "#fdf6e3", accent: "#268bd2", info: "#2aa198",
     ok: "#859900", attention: "#b58900", danger: "#dc322f",
     status_bg: "#eee8d5", status_fg: "#657b83",
+    project: "#0f7a6c", worktree: "#6c71c4",
   }),
 ]);
 

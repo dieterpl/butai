@@ -37,7 +37,9 @@ import {
   machineRows,
   toggleAllSpaces,
   toggleFold,
+  type SpaceRow,
 } from "../logic/fleet.ts";
+import { projectKey, projectsOf, treeName } from "../logic/worktrees.ts";
 import { daemonOf, qid, type Qid, type QualifiedWorkspace } from "../logic/events.ts";
 import {
   ARROW_ALIASES,
@@ -74,6 +76,12 @@ import { HelpPage } from "../pages/HelpPage.tsx";
 function withWs(p: PageProps, f: (ws: Qid) => unknown): void {
   if (p.ws) void f(p.ws.id);
   else p.actions.toast("no workspace");
+}
+
+/** The other open worktrees of the project `ws` is in, as places to move an agent to. */
+function otherTrees(p: PageProps, ws: Qid): { ws: Qid; name: string }[] {
+  const trees = projectsOf(p.world.workspaces).find((t) => t.some((w) => w.id === ws)) ?? [];
+  return trees.filter((w) => w.id !== ws && w.checkout).map((w) => ({ ws: w.id, name: treeName(w.checkout!) }));
 }
 
 /** What a pane is called, for the question `kill` asks before ending it. */
@@ -160,6 +168,12 @@ function pressWork(p: PageProps, act: WorkActions, surface: string, key: string)
     case VerbId.PickAgent: return act.spawn(true);
     case VerbId.Ack: return needPane((x) => act.ack(x));
     case VerbId.Kill: return needPane((x) => act.kill(x));
+    case VerbId.Worktrees: return withWs(p, (w) => p.on.worktrees(w));
+    case VerbId.MoveAgent:
+      return withWs(p, (w) =>
+        p.ws!.agents.some((a) => a.pane === pane)
+          ? p.actions.moveAgent(w, pane!, paneLabel(p.ws, pane!), otherTrees(p, w))
+          : p.actions.toast("put an agent on the stage to move it"));
     case VerbId.NewShell: return act.newProc();
     case VerbId.Restart: return needPane((x) => act.restart(x));
     case VerbId.Stage: return needPath((x) => act.stage(x));
@@ -304,7 +318,10 @@ function Work(p: PageProps) {
       ws={p.ws}
       actions={act}
       focus={p.focus}
-      on={{ selectPane: (pane) => { p.on.setPane(pane); p.on.setFocus(p.ws?.agents.some(a => a.pane === pane) ? "agents" : "procs"); }, rails: (open) => p.on.setRails(open) }}
+      on={{ selectPane: (pane) => { p.on.setPane(pane); p.on.setFocus(p.ws?.agents.some(a => a.pane === pane) ? "agents" : "procs"); }, rails: (open) => p.on.setRails(open),
+        goTree: (ws) => { p.on.setWsId(String(ws)); p.on.setFocus("agents"); },
+        worktrees: () => withWs(p, (w) => p.on.worktrees(w)),
+        closeTree: (ws) => p.on.closeSpace(ws) }}
       view={view}
       theme={p.term}
       fontPx={p.view.fontPx}
@@ -335,10 +352,17 @@ function Home(p: PageProps) {
   const on: HomeCallbacks = {
     walk: (sel) => p.on.setSel(sel),
     preview: (agent) => {
-      const folds = { ...p.view.folds, machines: new Set(p.view.folds.machines), spaces: new Set(p.view.folds.spaces) };
+      const folds = {
+        ...p.view.folds,
+        machines: new Set(p.view.folds.machines),
+        projects: new Set(p.view.folds.projects),
+        spaces: new Set(p.view.folds.spaces),
+      };
       const machine = machines.find(m => m.daemon === agent.daemon);
       if (machine) folds.machines.delete(machine.label);
       folds.spaces.delete(agent.ws);
+      const home = p.world.workspaces.find((w) => w.id === agent.ws);
+      if (home) folds.projects.delete(projectKey(home));
       const revealed = homeRows(spaces, machines, folds);
       const next = revealed.findIndex(r => r.kind === HomeRowKind.Agent && r.row.pane === agent.pane);
       if (next < 0) return;
@@ -370,8 +394,10 @@ function Home(p: PageProps) {
       if (space.preferred) void p.actions.spawn(space.ws, space.preferred);
       else void p.actions.spawnPick(space.ws, false, null);
     },
-    close: (space) => {
-      void p.actions.closeWorkspace(space.ws, space.name);
+    close: (space) => p.on.closeSpace(space.ws),
+    worktrees: (space) => p.on.worktrees(space.ws),
+    move: (row) => {
+      void p.actions.moveAgent(row.ws, row.pane, row.agent.title, otherTrees(p, row.ws));
     },
     closeChat: (row) => {
       void p.actions.kill(row.ws, row.pane, row.agent.title);
@@ -389,6 +415,13 @@ function Home(p: PageProps) {
     },
   };
 
+  // The workspace the cursor is in: a project's is its main checkout.
+  const inSpace = (): SpaceRow | undefined =>
+    row?.kind === HomeRowKind.Space || row?.kind === HomeRowKind.Closed ? row.space
+    : row?.kind === HomeRowKind.Project ? row.trees[0]
+    : row?.kind === HomeRowKind.Agent ? spaces.find((s) => s.ws === row.row.ws)
+    : undefined;
+
   const act: HomeActions = {
     newWorkspace: () => p.on.newWorkspace(),
     press: (surface, key) => {
@@ -399,12 +432,14 @@ function Home(p: PageProps) {
         if (row?.kind === HomeRowKind.Machine) {
           on.fold({ ...p.view.folds, machines: toggleFold(p.view.folds.machines, row.label ?? "") });
         } else if (row?.kind === HomeRowKind.Space) on.go(row.space.ws);
+        else if (row?.kind === HomeRowKind.Project) on.go(row.trees[0]!.ws);
+        else if (row?.kind === HomeRowKind.Closed) on.worktrees(row.space);
         else if (cursor && row?.kind === HomeRowKind.Agent) on.open({ ws: cursor.ws, pane: cursor.pane });
         else p.actions.toast("nothing to open here");
         return;
       }
       if (verb?.id === VerbId.NewAgent || verb?.id === VerbId.PickAgent) {
-        const space = row?.kind === HomeRowKind.Space ? row.space : spaces.find(s => s.ws === cursor?.ws);
+        const space = inSpace();
         if (space && verb.id === VerbId.PickAgent) void p.actions.spawnPick(space.ws, true, null);
         else if (space) on.start(space);
         else p.actions.toast("put the cursor on a project to start an agent");
@@ -415,6 +450,8 @@ function Home(p: PageProps) {
       // Chat and workspace close actions both ask before ending anything.
       if (verb?.id === VerbId.Kill) {
         if (row?.kind === HomeRowKind.Space) on.close(row.space);
+        else if (row?.kind === HomeRowKind.Project) p.actions.toast(`${row.name} has several worktrees open: x on each closes it`);
+        else if (row?.kind === HomeRowKind.Closed) p.actions.toast("those are not open");
         else if (cursor) void p.actions.kill(cursor.ws, cursor.pane, cursor.agent.title);
         else p.actions.toast("nothing selected");
         return;
@@ -425,6 +462,8 @@ function Home(p: PageProps) {
           on.fold({ ...f, machines: toggleFold(f.machines, row.label ?? "") });
         } else if (row?.kind === HomeRowKind.Space) {
           on.fold({ ...f, spaces: toggleFold(f.spaces, row.space.ws) });
+        } else if (row?.kind === HomeRowKind.Project) {
+          on.fold({ ...f, projects: toggleFold(f.projects, row.key) });
         } else if (row?.kind === HomeRowKind.Agent) {
           // `z` on an agent folds the project it is *in*, and takes the cursor
           // up to that row — the only move that leaves the cursor on something
@@ -436,6 +475,17 @@ function Home(p: PageProps) {
             on.fold({ ...f, spaces: toggleFold(f.spaces, space.space.ws) });
           }
         }
+        return;
+      }
+      if (verb?.id === VerbId.Worktrees) {
+        const space = inSpace();
+        if (space) on.worktrees(space);
+        else p.actions.toast("put the cursor on a project to open a worktree of it");
+        return;
+      }
+      if (verb?.id === VerbId.MoveAgent) {
+        if (cursor && row?.kind === HomeRowKind.Agent) on.move(cursor);
+        else p.actions.toast("put the cursor on an agent to move it");
         return;
       }
       if (verb?.id === VerbId.FoldAll) {

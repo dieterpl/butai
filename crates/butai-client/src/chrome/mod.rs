@@ -283,7 +283,8 @@ pub enum BoothRow<'a> {
         preview: Option<usize>,
     },
     /// The worktrees of the project above that are on disk and not open.
-    Closed { space: SpaceRow<'a>, machine: &'a str, count: usize },
+    /// `tree` is set when it has open ones too, listed right above.
+    Closed { space: SpaceRow<'a>, machine: &'a str, count: usize, tree: bool },
     /// `sel` is the row's index in the *fleet list* — what
     /// [`fleet_route`](crate::workbench) resolves.
     /// The cursor counts rows of this list, not agents; see [`View::booth_sel`].
@@ -4663,8 +4664,9 @@ pub fn booth_rows<'a>(
                 push_space(&mut out, space, m.label, tree, folds, arrange);
             }
             let count = group[0].checkout.map_or(0, |c| c.closed.len());
-            if tree && count > 0 {
-                out.push(BoothRow::Closed { space: *group[0], machine: m.label, count });
+            let shut = !tree && folds.space_folded(m.label, group[0].cwd);
+            if count > 0 && !shut {
+                out.push(BoothRow::Closed { space: *group[0], machine: m.label, count, tree });
             }
         }
     }
@@ -4886,12 +4888,14 @@ impl RailRow {
 /// screen is open with its agents under it.
 pub fn rail_list(agents: &[AgentDto], ws: SessionId, view: &View) -> Vec<RailRow> {
     let rows = rail_agents(agents, ws, &view.agent_folds).into_iter().map(RailRow::Agent);
-    let Some(here) = view.rail_trees.iter().position(|t| t.id == ws) else {
+    let here = view.rail_trees.iter().position(|t| t.id == ws);
+    if here.is_none() && !view.rail_trees.is_empty() {
         return rows.collect();
-    };
-    let mut out: Vec<RailRow> = (0..=here).map(RailRow::Tree).collect();
+    }
+    let open = here.map_or(0, |i| i + 1);
+    let mut out: Vec<RailRow> = (0..open).map(RailRow::Tree).collect();
     out.extend(rows);
-    out.extend((here + 1..view.rail_trees.len()).map(RailRow::Tree));
+    out.extend((open..view.rail_trees.len()).map(RailRow::Tree));
     if view.rail_closed > 0 {
         out.push(RailRow::Closed);
     }
@@ -4899,7 +4903,7 @@ pub fn rail_list(agents: &[AgentDto], ws: SessionId, view: &View) -> Vec<RailRow
 }
 
 /// The project a workspace is a worktree of, as the rail lists it: its open
-/// worktrees in the fleet's order, and how many more there are on disk. Empty
+/// worktrees in the fleet's order, and how many more there are on disk. No list
 /// while it is the only one open.
 pub fn rail_trees(
     spaces: &[SpaceRow<'_>],
@@ -5568,11 +5572,13 @@ pub fn tree_row(area: LRect, row: &BoothRow<'_>, cursor: bool) -> Option<TreeRow
             let name = space.checkout.map_or(space.name, |c| &c.project).to_string();
             (area, name, format!("{trees} worktrees"), true, Some(*folded))
         }
-        BoothRow::Closed { count, .. } => {
+        BoothRow::Closed { count, tree, .. } => {
             // Shortened rather than scrolled: the number is what it is for.
-            let full = format!("{count} more not open…");
+            let full = not_open(*count, *tree);
             let room = under.width.saturating_sub(FLEET_INDENT + 2 + 6) as usize;
-            let name = if full.chars().count() <= room { full } else { format!("{count} more…") };
+            let short =
+                if *tree { format!("{count} more…") } else { format!("{count} trees…") };
+            let name = if full.chars().count() <= room { full } else { short };
             (under, name, String::new(), false, None)
         }
         BoothRow::Machine { .. } | BoothRow::Agent { .. } => return None,
@@ -5582,6 +5588,15 @@ pub fn tree_row(area: LRect, row: &BoothRow<'_>, cursor: bool) -> Option<TreeRow
     let keep = name.chars().count() as u16;
     let layout = lay_out_row(area, keep, &note, place, cursor);
     Some(TreeRow { name, note, layout, folded })
+}
+
+/// The worktrees on disk that are not open, beside open ones or on their own.
+fn not_open(count: usize, beside: bool) -> String {
+    match (beside, count) {
+        (true, n) => format!("{n} more not open…"),
+        (false, 1) => "1 worktree not open…".to_string(),
+        (false, n) => format!("{n} worktrees not open…"),
+    }
 }
 
 /// What a worktree has in it: files changed, commits not pushed — or, with
@@ -7608,7 +7623,7 @@ fn draw_rail_tree(
     let y = area.y + line;
     let bg = theme.row_bg(cursor);
     let RailRow::Tree(i) = row else {
-        let text = format!("{} more not open…", view.rail_closed);
+        let text = not_open(view.rail_closed, !view.rail_trees.is_empty());
         let ink = theme.faint;
         return draw_row(buf, area, y, cursor, false, "", &text, ink, "", ink, view.tick, theme);
     };
@@ -11049,6 +11064,13 @@ mod tests {
         };
         let mut view = View { focus: Focus::Agents, ..Default::default() };
         assert!(matches!(rail_list(&ws.agents, ws.id, &view)[..], [RailRow::Agent(_)]));
+        // The only one open still says there are others, or nobody would know.
+        view.rail_closed = 1;
+        let list = rail_list(&ws.agents, ws.id, &view);
+        assert!(matches!(list[..], [RailRow::Agent(_), RailRow::Closed]), "{list:?}");
+        let mut b = buf(160, 40);
+        draw(&mut b, 160, 40, &scene(&[], Some(&ws), &sys, &[]), &view, &Theme::default());
+        assert!(text_of(&b, 3).contains("1 worktree not open…"), "{}", text_of(&b, 3));
 
         view.rail_trees = vec![tree(5, "main", true), tree(7, "fold", false), tree(9, "x", false)];
         view.rail_closed = 2;
@@ -11261,8 +11283,8 @@ mod tests {
         }
     }
 
-    /// Two checkouts of one repository are one project with a row for each;
-    /// one is a plain project however many more are on disk.
+    /// Two checkouts of one repository are one project with a row for each; one
+    /// is a plain project, which says how many more are on disk.
     #[test]
     fn worktrees_are_a_layer_only_once_a_second_one_is_open() {
         let sys = SysDto::default();
@@ -11337,10 +11359,15 @@ mod tests {
         let rows = booth_rows(&spaces, ms, &folds, &Arrange::default());
         assert_eq!(shape(&rows)[1..], ["project:2", "space:notes", "agent:two:1"]);
 
-        // Close the worktree and it is the row it was before there was one.
+        // Close the worktree and it is the row it was before there was one, and
+        // folding it takes the line about the others along.
         let alone = [space(2, "butai", Some(&main))];
-        let rows = booth_rows(&alone, ms, &Folds::default(), &Arrange::default());
-        assert_eq!(shape(&rows), [machine.as_str(), "space:butai", "agent:three:2"]);
+        let mut folds = Folds::default();
+        let rows = booth_rows(&alone, ms, &folds, &Arrange::default());
+        assert_eq!(shape(&rows), [machine.as_str(), "space:butai", "agent:three:2", "closed:2"]);
+        folds.toggle_space(ms[0].label, "butai");
+        let rows = booth_rows(&alone, ms, &folds, &Arrange::default());
+        assert_eq!(shape(&rows), [machine.as_str(), "space:butai"]);
     }
 
     /// The fleet list moves only when the cursor comes within the margin of an

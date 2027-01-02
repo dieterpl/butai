@@ -75,6 +75,8 @@
   --color-bad: var(--bad);
   --color-term-bg: var(--term-bg);
   --color-term-fg: var(--term-fg);
+  --color-project: var(--project);
+  --color-worktree: var(--worktree);
   --color-status-bg: var(--status-bg);
   --color-status-fg: var(--status-fg);
 
